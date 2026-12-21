@@ -83,3 +83,39 @@ def test_collision_handling():
     assert table.search(first_key) == "value1"
     assert table.search(second_key) == "value2"
     assert len(table) == 2
+
+
+def test_load_factor():
+    table = HashTable(capacity=10)
+
+    table.insert("a", "1")
+    table.insert("b", "2")
+
+    assert table.load_factor() == 0.2
+
+
+def test_automatic_resizing():
+    table = HashTable(capacity=4)
+
+    table.insert("a", "1")
+    table.insert("b", "2")
+    table.insert("c", "3")
+    table.insert("d", "4")
+
+    assert table.capacity == 8
+
+
+def test_data_preserved_after_resizing():
+    table = HashTable(capacity=4)
+
+    table.insert("name", "Ishant")
+    table.insert("language", "Python")
+    table.insert("project", "Redis")
+    table.insert("status", "Building")
+
+    assert table.capacity == 8
+
+    assert table.search("name") == "Ishant"
+    assert table.search("language") == "Python"
+    assert table.search("project") == "Redis"
+    assert table.search("status") == "Building"
