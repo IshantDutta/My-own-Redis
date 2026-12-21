@@ -8,7 +8,7 @@ class HashNode:
 
 
 class HashTable:
-    """Hash table implementation using separate chaining."""
+    """Hash table using separate chaining and dynamic resizing."""
 
     def __init__(self, capacity=10):
         if capacity <= 0:
@@ -16,6 +16,7 @@ class HashTable:
 
         self.capacity = capacity
         self.size = 0
+        self.max_load_factor = 0.75
         self.buckets = [None] * capacity
 
     def _hash(self, key):
@@ -30,6 +31,26 @@ class HashTable:
             hash_value = hash_value * 33 + ord(character)
 
         return hash_value % self.capacity
+
+    def load_factor(self):
+        """Calculate the current load factor."""
+        return self.size / self.capacity
+
+    def _resize(self, new_capacity):
+        """Create a larger bucket array and redistribute entries."""
+
+        old_buckets = self.buckets
+
+        self.capacity = new_capacity
+        self.buckets = [None] * new_capacity
+        self.size = 0
+
+        for bucket in old_buckets:
+            current = bucket
+
+            while current is not None:
+                self.insert(current.key, current.value)
+                current = current.next
 
     def insert(self, key, value):
         """Insert or update a key-value pair."""
@@ -49,6 +70,9 @@ class HashTable:
         self.buckets[index] = new_node
 
         self.size += 1
+
+        if self.load_factor() > self.max_load_factor:
+            self._resize(self.capacity * 2)
 
     def search(self, key):
         """Find a value using its key."""
