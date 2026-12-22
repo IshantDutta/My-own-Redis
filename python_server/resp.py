@@ -118,3 +118,83 @@ def encode_bulk_string(value):
         + value
         + b"\r\n"
     )
+
+
+def parse_command_from_buffer(data):
+    """
+    Parse one RESP command from a TCP receive buffer.
+
+    Returns:
+        (parts, bytes_consumed) when a complete command exists.
+        None when more bytes are needed.
+
+    Raises:
+        ValueError for malformed RESP messages.
+    """
+
+    position = 0
+
+    # Read array header
+    end = data.find(b"\r\n", position)
+
+    if end == -1:
+        return None
+
+    header = data[position:end]
+
+    if not header.startswith(b"*"):
+        raise ValueError("Expected RESP array")
+
+    try:
+        count = int(header[1:])
+    except ValueError:
+        raise ValueError("Invalid array length")
+
+    if count <= 0:
+        raise ValueError("Array must contain at least one element")
+
+    position = end + 2
+    parts = []
+
+    for _ in range(count):
+
+        # Read bulk string header
+        end = data.find(b"\r\n", position)
+
+        if end == -1:
+            return None
+
+        header = data[position:end]
+
+        if not header.startswith(b"$"):
+            raise ValueError("Expected bulk string")
+
+        try:
+            length = int(header[1:])
+        except ValueError:
+            raise ValueError("Invalid bulk string length")
+
+        if length < 0:
+            raise ValueError("Invalid bulk string length")
+
+        position = end + 2
+
+        value_end = position + length
+
+        # Wait if the complete value and terminator haven't arrived
+        if value_end + 2 > len(data):
+            return None
+
+        value = data[position:value_end]
+
+        if data[value_end:value_end + 2] != b"\r\n":
+            raise ValueError("Invalid bulk string terminator")
+
+        try:
+            parts.append(value.decode("utf-8"))
+        except UnicodeDecodeError:
+            raise ValueError("Invalid UTF-8 in command")
+
+        position = value_end + 2
+
+    return parts, position
