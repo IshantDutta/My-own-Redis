@@ -1,6 +1,9 @@
 
 import socket
 
+from python_server.database import Database
+
+
 HOST = "127.0.0.1"
 PORT = 6379
 
@@ -8,25 +11,75 @@ BUFFER_SIZE = 1024
 MAX_MESSAGE_SIZE = 4096
 
 
-def process_command(command):
-    """Process a single client command."""
+def process_command(command, database):
+    """Parse and execute a database command."""
 
     command = command.strip()
 
     if not command:
         return "ERROR: Empty command"
 
-    if command.upper() == "PING":
+    parts = command.split(maxsplit=2)
+    operation = parts[0].upper()
+
+    if operation == "PING":
+        if len(parts) != 1:
+            return "ERROR: PING takes no arguments"
+
         return "PONG"
 
-    elif command.upper() == "EXIT":
+    elif operation == "SET":
+        if len(parts) != 3:
+            return "ERROR: Usage: SET key value"
+
+        key = parts[1]
+        value = parts[2]
+
+        return database.set(key, value)
+
+    elif operation == "GET":
+        if len(parts) != 2:
+            return "ERROR: Usage: GET key"
+
+        value = database.get(parts[1])
+
+        if value is None:
+            return "(nil)"
+
+        return value
+
+    elif operation == "DEL":
+        if len(parts) != 2:
+            return "ERROR: Usage: DEL key"
+
+        return "1" if database.delete(parts[1]) else "0"
+
+    elif operation == "EXISTS":
+        if len(parts) != 2:
+            return "ERROR: Usage: EXISTS key"
+
+        return "1" if database.exists(parts[1]) else "0"
+
+    elif operation == "DBSIZE":
+        if len(parts) != 1:
+            return "ERROR: DBSIZE takes no arguments"
+
+        return str(database.dbsize())
+
+    elif operation == "FLUSHDB":
+        if len(parts) != 1:
+            return "ERROR: FLUSHDB takes no arguments"
+
+        return database.flushdb()
+
+    elif operation == "EXIT":
         return "GOODBYE"
 
     else:
         return "ERROR: Unknown command"
 
 
-def handle_client(client_socket, client_address):
+def handle_client(client_socket, client_address, database):
     """Handle communication with one connected client."""
 
     print(f"Client connected: {client_address}")
@@ -44,19 +97,16 @@ def handle_client(client_socket, client_address):
 
             buffer += data
 
-            # Extract all complete messages
             while b"\n" in buffer:
 
                 message, buffer = buffer.split(b"\n", 1)
 
-                # Check message size
                 if len(message) > MAX_MESSAGE_SIZE:
                     client_socket.sendall(
                         b"ERROR: Message too large\n"
                     )
                     return
 
-                # Decode message safely
                 try:
                     command = message.decode("utf-8")
 
@@ -68,13 +118,12 @@ def handle_client(client_socket, client_address):
 
                 print(f"Received: {command}")
 
-                response = process_command(command)
+                response = process_command(command, database)
 
                 client_socket.sendall(
                     (response + "\n").encode("utf-8")
                 )
 
-            # Prevent unlimited incomplete message buffering
             if len(buffer) > MAX_MESSAGE_SIZE:
                 client_socket.sendall(
                     b"ERROR: Message too large\n"
@@ -94,6 +143,8 @@ def handle_client(client_socket, client_address):
 
 def start_server():
 
+    database = Database()
+
     server = socket.socket(
         socket.AF_INET,
         socket.SOCK_STREAM
@@ -106,7 +157,6 @@ def start_server():
     )
 
     server.bind((HOST, PORT))
-
     server.listen()
 
     print(f"Redis-like server running on {HOST}:{PORT}")
@@ -117,7 +167,11 @@ def start_server():
 
             client_socket, client_address = server.accept()
 
-            handle_client(client_socket, client_address)
+            handle_client(
+                client_socket,
+                client_address,
+                database
+            )
 
     except KeyboardInterrupt:
         print("\nShutting down server...")
