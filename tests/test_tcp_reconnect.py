@@ -5,40 +5,43 @@ HOST = "127.0.0.1"
 PORT = 6379
 
 
-def test_connection(number):
+def test_connection_reconnect():
+    """Verify that multiple clients can connect sequentially."""
 
-    client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    client.settimeout(3)
+    for number in range(1, 4):
 
-    try:
-        client.connect((HOST, PORT))
-        print(f"Client {number}: Connected")
+        client = socket.socket(
+            socket.AF_INET,
+            socket.SOCK_STREAM
+        )
 
-        client.sendall(b"PING\n")
+        client.settimeout(3)
 
-        buffer = b""
+        try:
+            client.connect((HOST, PORT))
 
-        while b"\n" not in buffer:
-            data = client.recv(1024)
+            print(f"Client {number}: Connected")
 
-            if not data:
-                raise ConnectionError("Server disconnected")
+            client.sendall(b"PING\n")
 
-            buffer += data
+            buffer = b""
 
-        response, remaining = buffer.split(b"\n", 1)
+            while b"\n" not in buffer:
+                data = client.recv(1024)
 
-        print(f"Client {number}: {response.decode()}")
+                if not data:
+                    raise ConnectionError(
+                        "Server disconnected"
+                    )
 
-    finally:
-        client.close()
-        print(f"Client {number}: Disconnected")
+                buffer += data
 
+            response, _ = buffer.split(b"\n", 1)
 
-if __name__ == "__main__":
+            assert response.decode("utf-8") == "PONG"
 
-    test_connection(1)
-    test_connection(2)
-    test_connection(3)
+            print(f"Client {number}: PONG")
 
-    print("\nReconnection test completed!")
+        finally:
+            client.close()
+            print(f"Client {number}: Disconnected")
