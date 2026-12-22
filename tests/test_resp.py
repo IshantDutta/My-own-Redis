@@ -92,3 +92,38 @@ def test_invalid_utf8():
 
     with pytest.raises(ValueError):
         parse_command(message)
+
+
+from python_server.resp import parse_command_from_buffer
+
+
+def test_incomplete_resp_message():
+    message = b"*2\r\n$4\r\nPI"
+
+    assert parse_command_from_buffer(message) is None
+
+
+def test_complete_resp_message_from_buffer():
+    message = b"*1\r\n$4\r\nPING\r\n"
+
+    result = parse_command_from_buffer(message)
+
+    assert result == (["PING"], len(message))
+
+
+def test_multiple_resp_messages_in_buffer():
+    first = b"*1\r\n$4\r\nPING\r\n"
+    second = b"*2\r\n$3\r\nGET\r\n$4\r\nname\r\n"
+
+    result = parse_command_from_buffer(first + second)
+
+    assert result == (["PING"], len(first))
+
+
+def test_invalid_resp_terminator():
+    message = b"*1\r\n$4\r\nPINGXX"
+
+    import pytest
+
+    with pytest.raises(ValueError):
+        parse_command_from_buffer(message)
