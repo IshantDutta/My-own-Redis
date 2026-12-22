@@ -1,0 +1,94 @@
+
+import pytest
+
+from python_server.resp import (
+    encode_command,
+    parse_command,
+    encode_simple_string,
+    encode_error,
+    encode_integer,
+    encode_bulk_string,
+)
+
+
+def test_encode_command():
+    result = encode_command(["SET", "name", "Ishant"])
+
+    expected = (
+        b"*3\r\n"
+        b"$3\r\nSET\r\n"
+        b"$4\r\nname\r\n"
+        b"$6\r\nIshant\r\n"
+    )
+
+    assert result == expected
+
+
+def test_parse_command():
+    message = (
+        b"*3\r\n"
+        b"$3\r\nSET\r\n"
+        b"$4\r\nname\r\n"
+        b"$6\r\nIshant\r\n"
+    )
+
+    assert parse_command(message) == ["SET", "name", "Ishant"]
+
+
+def test_command_with_spaces():
+    message = encode_command(["SET", "project", "My Own Redis"])
+
+    assert parse_command(message) == [
+        "SET",
+        "project",
+        "My Own Redis",
+    ]
+
+
+def test_unicode_command():
+    message = encode_command(["SET", "greeting", "नमस्ते"])
+
+    assert parse_command(message) == [
+        "SET",
+        "greeting",
+        "नमस्ते",
+    ]
+
+
+def test_encode_simple_string():
+    assert encode_simple_string("OK") == b"+OK\r\n"
+
+
+def test_encode_error():
+    assert encode_error("Something went wrong") == (
+        b"-Something went wrong\r\n"
+    )
+
+
+def test_encode_integer():
+    assert encode_integer(42) == b":42\r\n"
+
+
+def test_encode_bulk_string():
+    assert encode_bulk_string("Ishant") == b"$6\r\nIshant\r\n"
+
+
+def test_encode_null_bulk_string():
+    assert encode_bulk_string(None) == b"$-1\r\n"
+
+
+def test_invalid_array_header():
+    with pytest.raises(ValueError):
+        parse_command(b"hello\r\n")
+
+
+def test_invalid_bulk_string():
+    with pytest.raises(ValueError):
+        parse_command(b"*1\r\n$3\r\nAB\r\n")
+
+
+def test_invalid_utf8():
+    message = b"*1\r\n$1\r\n\xff\r\n"
+
+    with pytest.raises(ValueError):
+        parse_command(message)
