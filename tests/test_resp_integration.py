@@ -142,3 +142,90 @@ def test_unknown_command_returns_resp_error():
     finally:
         client.close()
         thread.join(timeout=1)
+
+
+def start_client_handler(database):
+    """Start an independent client handler using a shared database."""
+
+    server_socket, client_socket = socket.socketpair()
+
+    thread = threading.Thread(
+        target=handle_client,
+        args=(server_socket, ("test-client", 0), database),
+        daemon=True,
+    )
+
+    thread.start()
+    client_socket.settimeout(3)
+
+    return client_socket, thread
+
+
+def test_two_clients_can_connect_simultaneously():
+    database = Database()
+
+    client_a, thread_a = start_client_handler(database)
+    client_b, thread_b = start_client_handler(database)
+
+    try:
+        # Client A writes data.
+        client_a.sendall(
+            encode_command(["SET", "shared", "hello"])
+        )
+
+        response_type, value, _ = receive_response(client_a)
+
+        assert response_type == "simple"
+        assert value == "OK"
+
+        # Client A stays connected while Client B reads.
+        client_b.sendall(
+            encode_command(["GET", "shared"])
+        )
+
+        response_type, value, _ = receive_response(client_b)
+
+        assert response_type == "bulk"
+        assert value == "hello"
+
+    finally:
+        client_a.close()
+        client_b.close()
+
+        thread_a.join(timeout=1)
+        thread_b.join(timeout=1)
+
+
+def test_client_disconnect_does_not_affect_other_client():
+    database = Database()
+
+    client_a, thread_a = start_client_handler(database)
+    client_b, thread_b = start_client_handler(database)
+
+    try:
+        client_a.sendall(
+            encode_command(["SET", "key", "value"])
+        )
+
+        response_type, value, _ = receive_response(client_a)
+
+        assert response_type == "simple"
+        assert value == "OK"
+
+        # Disconnect Client A.
+        client_a.close()
+        thread_a.join(timeout=1)
+
+        # Client B should still be able to access the database.
+        client_b.sendall(
+            encode_command(["GET", "key"])
+        )
+
+        response_type, value, _ = receive_response(client_b)
+
+        assert response_type == "bulk"
+        assert value == "value"
+
+    finally:
+        client_b.close()
+        thread_b.join(timeout=1)
