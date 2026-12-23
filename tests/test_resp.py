@@ -10,6 +10,8 @@ from python_server.resp import (
     encode_bulk_string,
 )
 
+from python_server.resp import parse_response_from_buffer
+
 
 def test_encode_command():
     result = encode_command(["SET", "name", "Ishant"])
@@ -127,3 +129,67 @@ def test_invalid_resp_terminator():
 
     with pytest.raises(ValueError):
         parse_command_from_buffer(message)
+
+
+
+def test_parse_simple_string_response():
+    result = parse_response_from_buffer(b"+PONG\r\n")
+    assert result == ("simple", "PONG", 7)
+
+
+def test_parse_error_response():
+    result = parse_response_from_buffer(b"-Invalid command\r\n")
+    assert result == ("error", "Invalid command", 18)
+
+
+def test_parse_integer_response():
+    result = parse_response_from_buffer(b":123\r\n")
+    assert result == ("integer", 123, 6)
+
+
+def test_parse_bulk_string_response():
+    result = parse_response_from_buffer(b"$5\r\nhello\r\n")
+    assert result == ("bulk", "hello", 11)
+
+
+def test_parse_null_bulk_string_response():
+    result = parse_response_from_buffer(b"$-1\r\n")
+    assert result == ("bulk", None, 5)
+
+
+def test_parse_incomplete_response():
+    result = parse_response_from_buffer(b"$5\r\nhel")
+    assert result is None
+
+
+def test_parse_incomplete_header():
+    result = parse_response_from_buffer(b"$5\r")
+    assert result is None
+
+
+def test_parse_multiple_responses_in_buffer():
+    data = b"+PONG\r\n:10\r\n"
+
+    first = parse_response_from_buffer(data)
+
+    assert first == ("simple", "PONG", 7)
+
+    second = parse_response_from_buffer(data[first[2]:])
+
+    assert second == ("integer", 10, 5)
+
+
+def test_parse_invalid_integer_response():
+    try:
+        parse_response_from_buffer(b":abc\r\n")
+        assert False
+    except ValueError:
+        pass
+
+
+def test_parse_invalid_bulk_terminator():
+    try:
+        parse_response_from_buffer(b"$5\r\nhelloXX")
+        assert False
+    except ValueError:
+        pass

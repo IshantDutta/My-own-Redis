@@ -198,3 +198,92 @@ def parse_command_from_buffer(data):
         position = value_end + 2
 
     return parts, position
+
+
+def parse_response_from_buffer(data):
+    """
+    Parse one RESP2 response from a byte buffer.
+
+    Returns:
+        (response_type, value, bytes_consumed)
+
+    Returns None if the response is incomplete.
+    """
+
+    if not data:
+        return None
+
+    line_end = data.find(b"\r\n")
+
+    if line_end == -1:
+        return None
+
+    header = data[:line_end]
+
+    if not header:
+        raise ValueError("Empty RESP response")
+
+    response_type = chr(header[0])
+    payload = header[1:]
+
+    # Simple string: +OK\r\n
+    if response_type == "+":
+        try:
+            value = payload.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("Invalid UTF-8 in simple string")
+
+        return ("simple", value, line_end + 2)
+
+    # Error: -ERR message\r\n
+    elif response_type == "-":
+        try:
+            value = payload.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("Invalid UTF-8 in error response")
+
+        return ("error", value, line_end + 2)
+
+    # Integer: :123\r\n
+    elif response_type == ":":
+        try:
+            value = int(payload)
+        except ValueError:
+            raise ValueError("Invalid RESP integer")
+
+        return ("integer", value, line_end + 2)
+
+    # Bulk string: $5\r\nhello\r\n
+    elif response_type == "$":
+        try:
+            length = int(payload)
+        except ValueError:
+            raise ValueError("Invalid bulk string length")
+
+        if length < -1:
+            raise ValueError("Invalid bulk string length")
+
+        # Null bulk string
+        if length == -1:
+            return ("bulk", None, line_end + 2)
+
+        data_start = line_end + 2
+        data_end = data_start + length
+        message_end = data_end + 2
+
+        # Incomplete bulk string
+        if len(data) < message_end:
+            return None
+
+        if data[data_end:message_end] != b"\r\n":
+            raise ValueError("Invalid bulk string terminator")
+
+        try:
+            value = data[data_start:data_end].decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("Invalid UTF-8 in bulk string")
+
+        return ("bulk", value, message_end)
+
+    else:
+        raise ValueError("Unknown RESP response type")
