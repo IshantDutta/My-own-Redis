@@ -3,6 +3,14 @@ import socket
 
 from python_server.database import Database
 
+from python_server.resp import (
+    parse_command_from_buffer,
+    encode_simple_string,
+    encode_error,
+    encode_integer,
+    encode_bulk_string,
+)
+
 
 HOST = "127.0.0.1"
 PORT = 6379
@@ -12,7 +20,7 @@ MAX_MESSAGE_SIZE = 4096
 
 
 def process_command(command, database):
-    """Parse and execute a database command."""
+    """Execute a command and return its result."""
 
     command = command.strip()
 
@@ -32,10 +40,7 @@ def process_command(command, database):
         if len(parts) != 3:
             return "ERROR: Usage: SET key value"
 
-        key = parts[1]
-        value = parts[2]
-
-        return database.set(key, value)
+        return database.set(parts[1], parts[2])
 
     elif operation == "GET":
         if len(parts) != 2:
@@ -43,10 +48,7 @@ def process_command(command, database):
 
         value = database.get(parts[1])
 
-        if value is None:
-            return "(nil)"
-
-        return value
+        return value if value is not None else "(nil)"
 
     elif operation == "DEL":
         if len(parts) != 2:
@@ -79,8 +81,28 @@ def process_command(command, database):
         return "ERROR: Unknown command"
 
 
+def encode_response(command, response):
+    """Encode a command result using RESP2."""
+
+    operation = command[0].upper()
+
+    if isinstance(response, str) and response.startswith("ERROR:"):
+        return encode_error(response[6:].strip())
+
+    if operation == "GET":
+        if response == "(nil)":
+            return encode_bulk_string(None)
+
+        return encode_bulk_string(response)
+
+    if operation in ("DEL", "EXISTS", "DBSIZE"):
+        return encode_integer(int(response))
+
+    return encode_simple_string(response)
+
+
 def handle_client(client_socket, client_address, database):
-    """Handle communication with one connected client."""
+    """Handle RESP communication with one client."""
 
     print(f"Client connected: {client_address}")
 
@@ -97,38 +119,45 @@ def handle_client(client_socket, client_address, database):
 
             buffer += data
 
-            while b"\n" in buffer:
+            if len(buffer) > MAX_MESSAGE_SIZE:
+                client_socket.sendall(
+                    encode_error("Message too large")
+                )
+                break
 
-                message, buffer = buffer.split(b"\n", 1)
+            while buffer:
 
-                if len(message) > MAX_MESSAGE_SIZE:
+                try:
+                    result = parse_command_from_buffer(buffer)
+
+                except ValueError as error:
                     client_socket.sendall(
-                        b"ERROR: Message too large\n"
+                        encode_error(str(error))
                     )
                     return
 
-                try:
-                    command = message.decode("utf-8")
+                if result is None:
+                    break
 
-                except UnicodeDecodeError:
-                    client_socket.sendall(
-                        b"ERROR: Invalid UTF-8\n"
-                    )
-                    continue
+                command, consumed = result
+
+                buffer = buffer[consumed:]
 
                 print(f"Received: {command}")
 
-                response = process_command(command, database)
+                command_text = " ".join(command)
 
-                client_socket.sendall(
-                    (response + "\n").encode("utf-8")
+                response = process_command(
+                    command_text,
+                    database
                 )
 
-            if len(buffer) > MAX_MESSAGE_SIZE:
-                client_socket.sendall(
-                    b"ERROR: Message too large\n"
+                encoded_response = encode_response(
+                    command,
+                    response
                 )
-                break
+
+                client_socket.sendall(encoded_response)
 
     except ConnectionResetError:
         print("Client connection was reset.")
@@ -142,6 +171,7 @@ def handle_client(client_socket, client_address, database):
 
 
 def start_server():
+    """Start the RESP TCP server."""
 
     database = Database()
 
@@ -159,7 +189,7 @@ def start_server():
     server.bind((HOST, PORT))
     server.listen()
 
-    print(f"Redis-like server running on {HOST}:{PORT}")
+    print(f"RESP Redis-like server running on {HOST}:{PORT}")
     print("Waiting for connections...")
 
     try:
