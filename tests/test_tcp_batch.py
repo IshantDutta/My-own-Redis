@@ -1,36 +1,68 @@
 
 import socket
+import threading
 
-HOST = "127.0.0.1"
-PORT = 6379
+from python_server.database import Database
+from python_server.resp import (
+    encode_command,
+    parse_response_from_buffer,
+)
+from python_server.server import handle_client
 
-client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-client.settimeout(3)
 
-try:
-    client.connect((HOST, PORT))
+def test_multiple_resp_commands_in_one_packet():
+    server_socket, client_socket = socket.socketpair()
 
-    print("Connected to server")
+    database = Database()
 
-    # Send two commands together
-    client.sendall(b"PING\nPING\n")
+    server_thread = threading.Thread(
+        target=handle_client,
+        args=(server_socket, ("test-client", 0), database),
+        daemon=True,
+    )
 
-    # Collect responses until two complete lines arrive
-    buffer = b""
+    server_thread.start()
+    client_socket.settimeout(3)
 
-    while buffer.count(b"\n") < 2:
-        data = client.recv(1024)
+    try:
+        # Send two RESP commands in one TCP write.
+        commands = (
+            encode_command(["PING"]) +
+            encode_command(["PING"])
+        )
 
-        if not data:
-            raise ConnectionError("Server disconnected")
+        client_socket.sendall(commands)
 
-        buffer += data
+        buffer = b""
 
-    responses = buffer.split(b"\n")
+        # Receive first response.
+        while True:
+            result = parse_response_from_buffer(buffer)
 
-    print("Raw response:", repr(buffer))
-    print("First response:", responses[0].decode())
-    print("Second response:", responses[1].decode())
+            if result is not None:
+                response_type, value, consumed = result
+                buffer = buffer[consumed:]
+                break
 
-finally:
-    client.close()
+            buffer += client_socket.recv(1024)
+
+        assert response_type == "simple"
+        assert value == "PONG"
+
+        # Receive second response.
+        while True:
+            result = parse_response_from_buffer(buffer)
+
+            if result is not None:
+                response_type, value, consumed = result
+                buffer = buffer[consumed:]
+                break
+
+            buffer += client_socket.recv(1024)
+
+        assert response_type == "simple"
+        assert value == "PONG"
+
+    finally:
+        client_socket.close()
+        server_thread.join(timeout=1)
