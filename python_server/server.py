@@ -1,5 +1,6 @@
 
 import socket
+import threading
 
 from python_server.database import Database
 
@@ -47,7 +48,6 @@ def process_command(command, database):
             return "ERROR: Usage: GET key"
 
         value = database.get(parts[1])
-
         return value if value is not None else "(nil)"
 
     elif operation == "DEL":
@@ -110,11 +110,10 @@ def handle_client(client_socket, client_address, database):
 
     try:
         while True:
-
             data = client_socket.recv(BUFFER_SIZE)
 
             if not data:
-                print("Client disconnected.")
+                print(f"Client disconnected: {client_address}")
                 break
 
             buffer += data
@@ -126,7 +125,6 @@ def handle_client(client_socket, client_address, database):
                 break
 
             while buffer:
-
                 try:
                     result = parse_command_from_buffer(buffer)
 
@@ -140,10 +138,9 @@ def handle_client(client_socket, client_address, database):
                     break
 
                 command, consumed = result
-
                 buffer = buffer[consumed:]
 
-                print(f"Received: {command}")
+                print(f"Received from {client_address}: {command}")
 
                 command_text = " ".join(command)
 
@@ -160,18 +157,18 @@ def handle_client(client_socket, client_address, database):
                 client_socket.sendall(encoded_response)
 
     except ConnectionResetError:
-        print("Client connection was reset.")
+        print(f"Connection reset: {client_address}")
 
     except OSError as error:
-        print(f"Socket error: {error}")
+        print(f"Socket error for {client_address}: {error}")
 
     finally:
         client_socket.close()
-        print(f"Client connection closed: {client_address}")
+        print(f"Connection closed: {client_address}")
 
 
 def start_server():
-    """Start the RESP TCP server."""
+    """Start the multithreaded RESP TCP server."""
 
     database = Database()
 
@@ -187,21 +184,26 @@ def start_server():
     )
 
     server.bind((HOST, PORT))
-    server.listen()
+    server.listen(5)
 
-    print(f"RESP Redis-like server running on {HOST}:{PORT}")
+    print(f"Multithreaded RESP server running on {HOST}:{PORT}")
     print("Waiting for connections...")
 
     try:
         while True:
-
             client_socket, client_address = server.accept()
 
-            handle_client(
-                client_socket,
-                client_address,
-                database
+            client_thread = threading.Thread(
+                target=handle_client,
+                args=(
+                    client_socket,
+                    client_address,
+                    database
+                ),
+                daemon=True
             )
+
+            client_thread.start()
 
     except KeyboardInterrupt:
         print("\nShutting down server...")
