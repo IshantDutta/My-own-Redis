@@ -1,14 +1,40 @@
 
 import socket
+import threading
 
-HOST = "127.0.0.1"
-PORT = 6379
+from python_server.database import Database
+from python_server.resp import (
+    encode_command,
+    parse_response_from_buffer,
+)
+from python_server.server import handle_client
 
 
-def receive_line(client):
-    buffer = b""
+def start_test_server():
+    server_socket, client_socket = socket.socketpair()
 
-    while b"\n" not in buffer:
+    database = Database()
+
+    thread = threading.Thread(
+        target=handle_client,
+        args=(server_socket, ("test-client", 0), database),
+        daemon=True,
+    )
+
+    thread.start()
+    client_socket.settimeout(3)
+
+    return client_socket, thread
+
+
+def receive_response(client, buffer=b""):
+    while True:
+        result = parse_response_from_buffer(buffer)
+
+        if result is not None:
+            response_type, value, consumed = result
+            return response_type, value, buffer[consumed:]
+
         data = client.recv(1024)
 
         if not data:
@@ -16,32 +42,51 @@ def receive_line(client):
 
         buffer += data
 
-    message, remaining = buffer.split(b"\n", 1)
-    return message.decode("utf-8")
+
+def test_invalid_utf8_returns_resp_error():
+    client, thread = start_test_server()
+
+    try:
+        # RESP array with an invalid UTF-8 bulk string.
+        client.sendall(b"*1\r\n$1\r\n\xff\r\n")
+
+        response_type, value, _ = receive_response(client)
+
+        assert response_type == "error"
+        assert "UTF-8" in value
+
+    finally:
+        client.close()
+        thread.join(timeout=1)
 
 
-client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-client.settimeout(3)
+def test_malformed_request_returns_resp_error():
+    client, thread = start_test_server()
 
-try:
-    print("Connecting to server...")
+    try:
+        # Invalid array header.
+        client.sendall(b"*abc\r\n")
 
-    client.connect((HOST, PORT))
+        response_type, value, _ = receive_response(client)
 
-    print("Connected successfully!")
+        assert response_type == "error"
 
-    client.sendall(b"\xff\n")
-    print("Invalid UTF-8:", receive_line(client))
+    finally:
+        client.close()
+        thread.join(timeout=1)
 
-    client.sendall(b"\n")
-    print("Empty command:", receive_line(client))
 
-    client.sendall(b"PING\n")
-    print("PING:", receive_line(client))
+def test_valid_command_works_after_valid_request():
+    client, thread = start_test_server()
 
-except (socket.timeout, ConnectionError, OSError) as error:
-    print("TEST FAILED:", error)
+    try:
+        client.sendall(encode_command(["PING"]))
 
-finally:
-    client.close()
-    print("Test finished.")
+        response_type, value, _ = receive_response(client)
+
+        assert response_type == "simple"
+        assert value == "PONG"
+
+    finally:
+        client.close()
+        thread.join(timeout=1)
