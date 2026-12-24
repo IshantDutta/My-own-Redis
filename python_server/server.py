@@ -34,13 +34,11 @@ def process_command(command, database):
     if operation == "PING":
         if len(parts) != 1:
             return "ERROR: PING takes no arguments"
-
         return "PONG"
 
     elif operation == "SET":
         if len(parts) != 3:
             return "ERROR: Usage: SET key value"
-
         return database.set(parts[1], parts[2])
 
     elif operation == "GET":
@@ -53,25 +51,21 @@ def process_command(command, database):
     elif operation == "DEL":
         if len(parts) != 2:
             return "ERROR: Usage: DEL key"
-
         return "1" if database.delete(parts[1]) else "0"
 
     elif operation == "EXISTS":
         if len(parts) != 2:
             return "ERROR: Usage: EXISTS key"
-
         return "1" if database.exists(parts[1]) else "0"
 
     elif operation == "DBSIZE":
         if len(parts) != 1:
             return "ERROR: DBSIZE takes no arguments"
-
         return str(database.dbsize())
 
     elif operation == "FLUSHDB":
         if len(parts) != 1:
             return "ERROR: FLUSHDB takes no arguments"
-
         return database.flushdb()
 
     elif operation == "EXIT":
@@ -92,7 +86,6 @@ def encode_response(command, response):
     if operation == "GET":
         if response == "(nil)":
             return encode_bulk_string(None)
-
         return encode_bulk_string(response)
 
     if operation in ("DEL", "EXISTS", "DBSIZE"):
@@ -101,7 +94,7 @@ def encode_response(command, response):
     return encode_simple_string(response)
 
 
-def handle_client(client_socket, client_address, database):
+def handle_client(client_socket, client_address, database,stop_event=None):
     """Handle RESP communication with one client."""
 
     print(f"Client connected: {client_address}")
@@ -160,57 +153,170 @@ def handle_client(client_socket, client_address, database):
         print(f"Connection reset: {client_address}")
 
     except OSError as error:
-        print(f"Socket error for {client_address}: {error}")
+        #socket closure during an intentional shutdown is expected 
+        if stop_event is None or not stop_event.is_set():
+            print(f"connection error for {client_address}: {error}")
+
 
     finally:
         client_socket.close()
         print(f"Connection closed: {client_address}")
 
 
-def start_server():
-    """Start the multithreaded RESP TCP server."""
+class RedisServer:
+    """Manage the Redis server and its client worker threads."""
 
-    database = Database()
+    def __init__(self, host=HOST, port=PORT):
+        self.host = host
+        self.port = port
 
-    server = socket.socket(
-        socket.AF_INET,
-        socket.SOCK_STREAM
-    )
+        self.database = Database()
 
-    server.setsockopt(
-        socket.SOL_SOCKET,
-        socket.SO_REUSEADDR,
-        1
-    )
+        self.server_socket = None
 
-    server.bind((HOST, PORT))
-    server.listen(5)
+        self.stop_event = threading.Event()
+        self.lock = threading.Lock()
 
-    print(f"Multithreaded RESP server running on {HOST}:{PORT}")
-    print("Waiting for connections...")
+        self.client_sockets = set()
+        self.worker_threads = set()
 
-    try:
-        while True:
-            client_socket, client_address = server.accept()
+    def serve_forever(self):
+        """Start listening and accept client connections."""
 
-            client_thread = threading.Thread(
-                target=handle_client,
-                args=(
-                    client_socket,
-                    client_address,
-                    database
-                ),
-                daemon=True
+        server = socket.socket(
+            socket.AF_INET,
+            socket.SOCK_STREAM
+        )
+
+        server.setsockopt(
+            socket.SOL_SOCKET,
+            socket.SO_REUSEADDR,
+            1
+        )
+
+        server.bind((self.host, self.port))
+        server.listen(5)
+
+        # Periodically wake up to check the shutdown signal.
+        server.settimeout(0.5)
+
+        self.server_socket = server
+
+        print(
+            f"Redis server running on "
+            f"{self.host}:{self.port}"
+        )
+        print("Waiting for connections...")
+
+        try:
+            while not self.stop_event.is_set():
+
+                try:
+                    client_socket, client_address = server.accept()
+
+                except socket.timeout:
+                    continue
+
+                except OSError:
+                    if self.stop_event.is_set():
+                        break
+                    raise
+
+                with self.lock:
+
+                    if self.stop_event.is_set():
+                        client_socket.close()
+                        break
+
+                    worker = threading.Thread(
+                        target=self._client_worker,
+                        args=(client_socket, client_address),
+                        daemon=False
+                    )
+
+                    self.client_sockets.add(client_socket)
+                    self.worker_threads.add(worker)
+
+                    worker.start()
+
+        finally:
+            self.shutdown()
+
+    def _client_worker(self, client_socket, client_address):
+        """Run one client handler and unregister its resources."""
+
+        current_thread = threading.current_thread()
+
+        try:
+            handle_client(
+                client_socket,
+                client_address,
+                self.database,
+                self.stop_event
             )
 
-            client_thread.start()
+        finally:
+            with self.lock:
+                self.client_sockets.discard(client_socket)
+                self.worker_threads.discard(current_thread)
+
+    def shutdown(self):
+        """Stop accepting clients and close active connections."""
+
+        if self.stop_event.is_set():
+            return
+
+        print("\nShutting down Redis server...")
+
+        self.stop_event.set()
+
+        # Close the listening socket so no new connections are accepted.
+        if self.server_socket is not None:
+            try:
+                self.server_socket.close()
+            except OSError:
+                pass
+
+        # Take snapshots while holding the lock.
+        with self.lock:
+            clients = list(self.client_sockets)
+            workers = list(self.worker_threads)
+
+        # Interrupt active client connections.
+        for client_socket in clients:
+            try:
+                client_socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+            try:
+                client_socket.close()
+            except OSError:
+                pass
+
+        # Wait for worker threads to finish.
+        current_thread = threading.current_thread()
+
+        for worker in workers:
+            if worker is not current_thread:
+                worker.join(timeout=2)
+
+        print("Redis server shutdown complete.")
+
+
+def start_server():
+    """Create and run the Redis server."""
+
+    server = RedisServer()
+
+    try:
+        server.serve_forever()
 
     except KeyboardInterrupt:
-        print("\nShutting down server...")
+        print("\nShutdown requested by user.")
 
     finally:
-        server.close()
-        print("Server stopped.")
+        server.shutdown()
 
 
 if __name__ == "__main__":
