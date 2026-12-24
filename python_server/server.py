@@ -20,6 +20,7 @@ BUFFER_SIZE = 1024
 MAX_MESSAGE_SIZE = 4096
 
 
+
 def process_command(command, database):
     """Execute a command and return its result."""
 
@@ -68,11 +69,33 @@ def process_command(command, database):
             return "ERROR: FLUSHDB takes no arguments"
         return database.flushdb()
 
+    elif operation == "EXPIRE":
+        if len(parts) != 3:
+            return "ERROR: Usage: EXPIRE key seconds"
+
+        try:
+            seconds = int(parts[2])
+        except ValueError:
+            return "ERROR: Expiration time must be an integer"
+
+        return str(database.expire(parts[1], seconds))
+
+    elif operation == "TTL":
+        if len(parts) != 2:
+            return "ERROR: Usage: TTL key"
+        return str(database.ttl(parts[1]))
+
+    elif operation == "PERSIST":
+        if len(parts) != 2:
+            return "ERROR: Usage: PERSIST key"
+        return str(database.persist(parts[1]))
+
     elif operation == "EXIT":
         return "GOODBYE"
 
     else:
         return "ERROR: Unknown command"
+
 
 
 def encode_response(command, response):
@@ -88,7 +111,14 @@ def encode_response(command, response):
             return encode_bulk_string(None)
         return encode_bulk_string(response)
 
-    if operation in ("DEL", "EXISTS", "DBSIZE"):
+    if operation in (
+        "DEL",
+        "EXISTS",
+        "DBSIZE",
+        "EXPIRE",
+        "TTL",
+        "PERSIST",
+    ):
         return encode_integer(int(response))
 
     return encode_simple_string(response)
