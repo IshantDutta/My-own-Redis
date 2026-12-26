@@ -6,12 +6,13 @@ import time
 from python_server.server import RedisServer
 
 
-def start_server():
+def start_server(tmp_path):
     """Start a RedisServer on an available local port."""
 
     server = RedisServer(
         host="127.0.0.1",
-        port=0
+        port=0,
+        persistence_path=tmp_path / "test_snapshot.json"
     )
 
     server_thread = threading.Thread(
@@ -21,7 +22,7 @@ def start_server():
 
     server_thread.start()
 
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + 5
 
     while server.server_socket is None:
         if time.monotonic() >= deadline:
@@ -29,8 +30,7 @@ def start_server():
 
         time.sleep(0.01)
 
-    address = server.server_socket.getsockname()
-    port = address[1]
+    port = server.server_socket.getsockname()[1]
 
     return server, server_thread, port
 
@@ -68,8 +68,10 @@ def wait_for_workers(server, expected_count):
     )
 
 
-def test_shutdown_without_clients():
-    server, server_thread, port = start_server()
+def test_shutdown_without_clients(tmp_path):
+    """Server should shut down cleanly without connected clients."""
+
+    server, server_thread, port = start_server(tmp_path)
 
     try:
         server.shutdown()
@@ -79,7 +81,7 @@ def test_shutdown_without_clients():
         assert not server_thread.is_alive()
         assert server.stop_event.is_set()
 
-        # The listening socket should no longer accept connections.
+        # Verify that the listening port is no longer accepting connections.
         probe = socket.socket(
             socket.AF_INET,
             socket.SOCK_STREAM
@@ -94,13 +96,18 @@ def test_shutdown_without_clients():
         finally:
             probe.close()
 
+        # Verify that a snapshot was saved.
+        assert server.persistence_path.exists()
+
     finally:
         server.shutdown()
         server_thread.join(timeout=3)
 
 
-def test_shutdown_with_one_connected_client():
-    server, server_thread, port = start_server()
+def test_shutdown_with_one_connected_client(tmp_path):
+    """Server should close one active client during shutdown."""
+
+    server, server_thread, port = start_server(tmp_path)
 
     client = connect_client(port)
 
@@ -124,8 +131,10 @@ def test_shutdown_with_one_connected_client():
         server_thread.join(timeout=3)
 
 
-def test_shutdown_with_multiple_connected_clients():
-    server, server_thread, port = start_server()
+def test_shutdown_with_multiple_connected_clients(tmp_path):
+    """Server should close multiple active clients during shutdown."""
+
+    server, server_thread, port = start_server(tmp_path)
 
     clients = []
 
@@ -153,8 +162,10 @@ def test_shutdown_with_multiple_connected_clients():
         server_thread.join(timeout=3)
 
 
-def test_repeated_shutdown_is_safe():
-    server, server_thread, _ = start_server()
+def test_repeated_shutdown_is_safe(tmp_path):
+    """Calling shutdown multiple times should not cause errors."""
+
+    server, server_thread, _ = start_server(tmp_path)
 
     try:
         server.shutdown()
@@ -166,13 +177,17 @@ def test_repeated_shutdown_is_safe():
         assert not server_thread.is_alive()
         assert server.stop_event.is_set()
 
+        assert server.persistence_path.exists()
+
     finally:
         server.shutdown()
         server_thread.join(timeout=3)
 
 
-def test_worker_threads_terminate_after_shutdown():
-    server, server_thread, port = start_server()
+def test_worker_threads_terminate_after_shutdown(tmp_path):
+    """All client worker threads should terminate during shutdown."""
+
+    server, server_thread, port = start_server(tmp_path)
 
     clients = []
 
@@ -192,6 +207,8 @@ def test_worker_threads_terminate_after_shutdown():
             remaining_workers = list(server.worker_threads)
 
         assert remaining_workers == []
+
+        assert server.persistence_path.exists()
 
     finally:
         for client in clients:
