@@ -3,6 +3,7 @@ import socket
 import threading
 
 from python_server.database import Database
+from python_server.persistence import PersistenceManager
 
 from python_server.resp import (
     parse_command_from_buffer,
@@ -18,7 +19,7 @@ PORT = 6379
 
 BUFFER_SIZE = 1024
 MAX_MESSAGE_SIZE = 4096
-
+DEFAULT_PERSISTENCE_PATH = "redis_snapshot.json"
 
 
 def process_command(command, database):
@@ -97,7 +98,6 @@ def process_command(command, database):
         return "ERROR: Unknown command"
 
 
-
 def encode_response(command, response):
     """Encode a command result using RESP2."""
 
@@ -124,7 +124,7 @@ def encode_response(command, response):
     return encode_simple_string(response)
 
 
-def handle_client(client_socket, client_address, database,stop_event=None):
+def handle_client(client_socket, client_address, database, stop_event=None):
     """Handle RESP communication with one client."""
 
     print(f"Client connected: {client_address}")
@@ -183,10 +183,8 @@ def handle_client(client_socket, client_address, database,stop_event=None):
         print(f"Connection reset: {client_address}")
 
     except OSError as error:
-        #socket closure during an intentional shutdown is expected 
         if stop_event is None or not stop_event.is_set():
-            print(f"connection error for {client_address}: {error}")
-
+            print(f"Connection error for {client_address}: {error}")
 
     finally:
         client_socket.close()
@@ -194,24 +192,46 @@ def handle_client(client_socket, client_address, database,stop_event=None):
 
 
 class RedisServer:
-    """Manage the Redis server and its client worker threads."""
+    """Manage the Redis server, persistence and client workers."""
 
-    def __init__(self, host=HOST, port=PORT):
+    def __init__(
+        self,
+        host=HOST,
+        port=PORT,
+        persistence_path=DEFAULT_PERSISTENCE_PATH
+    ):
         self.host = host
         self.port = port
 
+        self.persistence_path = persistence_path
+
         self.database = Database()
+        self.persistence = PersistenceManager()
 
         self.server_socket = None
 
         self.stop_event = threading.Event()
         self.lock = threading.Lock()
+        self.shutdown_lock = threading.Lock()
 
         self.client_sockets = set()
         self.worker_threads = set()
 
+        self._shutdown_complete = False
+        self._persistence_loaded = False
+
     def serve_forever(self):
-        """Start listening and accept client connections."""
+        """Load the database and start accepting client connections."""
+
+        # Restore database before accepting any client requests.
+        self.persistence.load(
+            self.database,
+            self.persistence_path
+        )
+
+        self._persistence_loaded = True
+
+        print("Database snapshot loaded successfully.")
 
         server = socket.socket(
             socket.AF_INET,
@@ -226,16 +246,11 @@ class RedisServer:
 
         server.bind((self.host, self.port))
         server.listen(5)
-
-        # Periodically wake up to check the shutdown signal.
         server.settimeout(0.5)
 
         self.server_socket = server
 
-        print(
-            f"Redis server running on "
-            f"{self.host}:{self.port}"
-        )
+        print(f"Redis server running on {self.host}:{self.port}")
         print("Waiting for connections...")
 
         try:
@@ -291,47 +306,67 @@ class RedisServer:
                 self.worker_threads.discard(current_thread)
 
     def shutdown(self):
-        """Stop accepting clients and close active connections."""
+        """Stop clients, wait for workers and save the database."""
 
-        if self.stop_event.is_set():
-            return
+        with self.shutdown_lock:
 
-        print("\nShutting down Redis server...")
+            if self._shutdown_complete:
+                return
 
-        self.stop_event.set()
+            print("\nShutting down Redis server...")
 
-        # Close the listening socket so no new connections are accepted.
-        if self.server_socket is not None:
-            try:
-                self.server_socket.close()
-            except OSError:
-                pass
+            self.stop_event.set()
 
-        # Take snapshots while holding the lock.
-        with self.lock:
-            clients = list(self.client_sockets)
-            workers = list(self.worker_threads)
+            if self.server_socket is not None:
+                try:
+                    self.server_socket.close()
+                except OSError:
+                    pass
 
-        # Interrupt active client connections.
-        for client_socket in clients:
-            try:
-                client_socket.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+            with self.lock:
+                clients = list(self.client_sockets)
+                workers = list(self.worker_threads)
 
-            try:
-                client_socket.close()
-            except OSError:
-                pass
+            for client_socket in clients:
+                try:
+                    client_socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
-        # Wait for worker threads to finish.
-        current_thread = threading.current_thread()
+                try:
+                    client_socket.close()
+                except OSError:
+                    pass
 
-        for worker in workers:
-            if worker is not current_thread:
-                worker.join(timeout=2)
+            current_thread = threading.current_thread()
 
-        print("Redis server shutdown complete.")
+            for worker in workers:
+                if worker is not current_thread:
+                    worker.join(timeout=2)
+
+            # Do not save if a worker is still running.
+            active_workers = [
+                worker for worker in workers
+                if worker.is_alive()
+            ]
+
+            if active_workers:
+                raise RuntimeError(
+                    "Cannot save database while client workers remain active"
+                )
+
+            # Save only after all client operations have finished.
+            if self._persistence_loaded:
+                self.persistence.save(
+                    self.database,
+                    self.persistence_path
+                )
+
+                print("Database snapshot saved successfully.")
+
+            self._shutdown_complete = True
+
+            print("Redis server shutdown complete.")
 
 
 def start_server():
