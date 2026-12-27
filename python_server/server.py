@@ -4,6 +4,7 @@ import threading
 
 from python_server.database import Database
 from python_server.persistence import PersistenceManager
+from python_server.snapshot_scheduler import SnapshotScheduler
 
 from python_server.resp import (
     parse_command_from_buffer,
@@ -19,7 +20,9 @@ PORT = 6379
 
 BUFFER_SIZE = 1024
 MAX_MESSAGE_SIZE = 4096
+
 DEFAULT_PERSISTENCE_PATH = "redis_snapshot.json"
+DEFAULT_SNAPSHOT_INTERVAL = 60
 
 
 def process_command(command, database):
@@ -192,21 +195,28 @@ def handle_client(client_socket, client_address, database, stop_event=None):
 
 
 class RedisServer:
-    """Manage the Redis server, persistence and client workers."""
+    """Manage Redis networking, periodic snapshots and persistence."""
 
     def __init__(
         self,
         host=HOST,
         port=PORT,
-        persistence_path=DEFAULT_PERSISTENCE_PATH
+        persistence_path=DEFAULT_PERSISTENCE_PATH,
+        snapshot_interval=DEFAULT_SNAPSHOT_INTERVAL,
     ):
         self.host = host
         self.port = port
-
         self.persistence_path = persistence_path
 
         self.database = Database()
         self.persistence = PersistenceManager()
+
+        self.snapshot_scheduler = SnapshotScheduler(
+            database=self.database,
+            file_path=self.persistence_path,
+            interval=snapshot_interval,
+            persistence=self.persistence,
+        )
 
         self.server_socket = None
 
@@ -221,39 +231,49 @@ class RedisServer:
         self._persistence_loaded = False
 
     def serve_forever(self):
-        """Load the database and start accepting client connections."""
-
-        # Restore database before accepting any client requests.
-        self.persistence.load(
-            self.database,
-            self.persistence_path
-        )
-
-        self._persistence_loaded = True
-
-        print("Database snapshot loaded successfully.")
-
-        server = socket.socket(
-            socket.AF_INET,
-            socket.SOCK_STREAM
-        )
-
-        server.setsockopt(
-            socket.SOL_SOCKET,
-            socket.SO_REUSEADDR,
-            1
-        )
-
-        server.bind((self.host, self.port))
-        server.listen(5)
-        server.settimeout(0.5)
-
-        self.server_socket = server
-
-        print(f"Redis server running on {self.host}:{self.port}")
-        print("Waiting for connections...")
+        """Load the database, start snapshots and accept clients."""
 
         try:
+            # Restore database before accepting client requests.
+            loaded = self.persistence.load(
+                self.database,
+                self.persistence_path
+            )
+
+            self._persistence_loaded = True
+
+            if loaded:
+                print("Database snapshot loaded successfully.")
+            else:
+                print("No previous snapshot found. Starting empty database.")
+
+            server = socket.socket(
+                socket.AF_INET,
+                socket.SOCK_STREAM
+            )
+
+            server.setsockopt(
+                socket.SOL_SOCKET,
+                socket.SO_REUSEADDR,
+                1
+            )
+
+            server.bind((self.host, self.port))
+            server.listen(5)
+            server.settimeout(0.5)
+
+            self.server_socket = server
+
+            # Start periodic snapshots after successful initialization.
+            self.snapshot_scheduler.start()
+
+            print(f"Redis server running on {self.host}:{self.port}")
+            print(
+                f"Periodic snapshots enabled: "
+                f"every {self.snapshot_scheduler.interval} seconds"
+            )
+            print("Waiting for connections...")
+
             while not self.stop_event.is_set():
 
                 try:
@@ -276,7 +296,7 @@ class RedisServer:
                     worker = threading.Thread(
                         target=self._client_worker,
                         args=(client_socket, client_address),
-                        daemon=False
+                        daemon=False,
                     )
 
                     self.client_sockets.add(client_socket)
@@ -297,7 +317,7 @@ class RedisServer:
                 client_socket,
                 client_address,
                 self.database,
-                self.stop_event
+                self.stop_event,
             )
 
         finally:
@@ -306,7 +326,7 @@ class RedisServer:
                 self.worker_threads.discard(current_thread)
 
     def shutdown(self):
-        """Stop clients, wait for workers and save the database."""
+        """Stop workers and scheduler before the final snapshot."""
 
         with self.shutdown_lock:
 
@@ -316,6 +336,13 @@ class RedisServer:
             print("\nShutting down Redis server...")
 
             self.stop_event.set()
+
+            # Stop periodic snapshots first.
+            # Wait for any active snapshot to finish.
+            if not self.snapshot_scheduler.stop(timeout=None):
+                raise RuntimeError(
+                    "Snapshot scheduler failed to stop"
+                )
 
             if self.server_socket is not None:
                 try:
@@ -327,6 +354,7 @@ class RedisServer:
                 clients = list(self.client_sockets)
                 workers = list(self.worker_threads)
 
+            # Close active client connections.
             for client_socket in clients:
                 try:
                     client_socket.shutdown(socket.SHUT_RDWR)
@@ -338,13 +366,13 @@ class RedisServer:
                 except OSError:
                     pass
 
+            # Wait for client workers to finish.
             current_thread = threading.current_thread()
 
             for worker in workers:
                 if worker is not current_thread:
                     worker.join(timeout=2)
 
-            # Do not save if a worker is still running.
             active_workers = [
                 worker for worker in workers
                 if worker.is_alive()
@@ -355,14 +383,14 @@ class RedisServer:
                     "Cannot save database while client workers remain active"
                 )
 
-            # Save only after all client operations have finished.
+            # Perform the final snapshot after all workers stop.
             if self._persistence_loaded:
                 self.persistence.save(
                     self.database,
                     self.persistence_path
                 )
 
-                print("Database snapshot saved successfully.")
+                print("Final database snapshot saved successfully.")
 
             self._shutdown_complete = True
 
