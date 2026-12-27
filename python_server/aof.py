@@ -7,6 +7,8 @@ import time
 
 from pathlib import Path
 
+from python_server.database import Database
+
 
 AOF_VERSION = 1
 
@@ -31,11 +33,7 @@ class AOFManager:
         self.lock = threading.RLock()
 
     def append(self, command):
-        """
-        Append a database write command to the AOF.
-
-        Returns False for commands that do not modify the database.
-        """
+        """Append a database write command to the AOF."""
 
         if not isinstance(command, (list, tuple)) or not command:
             raise AOFError("Command must be a non-empty sequence")
@@ -99,12 +97,10 @@ class AOFManager:
 
     def replay(self, database):
         """
-        Replay complete AOF records into a database.
+        Replay AOF records transactionally.
 
-        An incomplete final line is treated as a crash-interrupted
-        write and discarded. Corrupted complete records are rejected.
-
-        Returns the number of successfully replayed records.
+        The live database is modified only after every record
+        has been successfully applied to a temporary database.
         """
 
         if not self.file_path.exists():
@@ -117,8 +113,6 @@ class AOFManager:
 
                     records, valid_length = self._parse_records(data)
 
-                    # Remove an incomplete final record so future
-                    # appends cannot join onto corrupted bytes.
                     if valid_length < len(data):
                         aof_file.seek(valid_length)
                         aof_file.truncate()
@@ -133,20 +127,44 @@ class AOFManager:
                 f"Could not read AOF file: {error}"
             ) from error
 
-        replayed = 0
+        # Create a temporary database containing the current state.
+        temporary_database = self._clone_database(database)
 
         try:
-            with database.lock:
-                for record in records:
-                    self._apply_record(database, record)
-                    replayed += 1
+            for record in records:
+                self._apply_record(temporary_database, record)
 
-        except (ValueError, TypeError, KeyError, OverflowError) as error:
+        except Exception as error:
             raise AOFError(
                 f"Could not replay AOF record: {error}"
             ) from error
 
-        return replayed
+        # Commit the restored state only after successful replay.
+        with database.lock:
+            with temporary_database.lock:
+                database.store = temporary_database.store
+                database.expiration = temporary_database.expiration
+
+        return len(records)
+
+    def _clone_database(self, database):
+        """Create an independent copy of the current database."""
+
+        temporary_database = Database()
+
+        with database.lock:
+            for key in database.store.keys():
+                database._remove_if_expired(key)
+
+            for key in database.store.keys():
+                value = database.store.search(key)
+                temporary_database.store.insert(key, value)
+
+            temporary_database.expiration.expirations = (
+                database.expiration.expirations.copy()
+            )
+
+        return temporary_database
 
     def _parse_records(self, data):
         """Validate complete JSON Lines records."""
@@ -160,11 +178,12 @@ class AOFManager:
             is_complete = line.endswith(b"\n")
 
             if not is_complete:
-                # Only an incomplete final record may be discarded.
                 if index == len(lines) - 1:
                     break
 
-                raise AOFError("Incomplete AOF record before end of file")
+                raise AOFError(
+                    "Incomplete AOF record before end of file"
+                )
 
             raw_record = line[:-1]
 
@@ -234,7 +253,7 @@ class AOFManager:
             )
 
     def _apply_record(self, database, record):
-        """Apply one validated record to the database."""
+        """Apply one validated record to a database."""
 
         command = record["command"]
         operation = command[0].upper()
@@ -259,3 +278,4 @@ class AOFManager:
 
         elif operation == "PERSIST":
             database.persist(command[1])
+
