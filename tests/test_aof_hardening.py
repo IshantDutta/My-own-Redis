@@ -9,8 +9,6 @@ from python_server.database import Database
 
 
 def test_concurrent_appends_produce_valid_records(tmp_path):
-    """Concurrent writes must produce complete, valid AOF records."""
-
     file_path = tmp_path / "appendonly.aof"
     manager = AOFManager(file_path)
 
@@ -47,14 +45,20 @@ def test_concurrent_appends_produce_valid_records(tmp_path):
 
     records = [json.loads(line) for line in lines]
 
+    sequences = sorted(
+        record["sequence"] for record in records
+    )
+
+    assert sequences == list(
+        range(1, thread_count * commands_per_thread + 1)
+    )
+
     for record in records:
-        assert record["version"] == 1
+        assert record["version"] == 2
         assert record["command"][0] == "SET"
 
 
 def test_corruption_in_middle_of_aof_is_rejected(tmp_path):
-    """Corruption in a complete record must not be ignored."""
-
     file_path = tmp_path / "appendonly.aof"
     manager = AOFManager(file_path)
 
@@ -71,7 +75,6 @@ def test_corruption_in_middle_of_aof_is_rejected(tmp_path):
     with pytest.raises(AOFError):
         manager.replay(database)
 
-    # Validation should happen before any replay modifications.
     assert database.get("existing") == "preserve"
     assert database.dbsize() == 1
 
@@ -80,8 +83,6 @@ def test_failed_replay_does_not_partially_modify_database(
     tmp_path,
     monkeypatch,
 ):
-    """An unexpected replay failure must not leave partial state."""
-
     manager = AOFManager(tmp_path / "appendonly.aof")
 
     manager.append(["SET", "first", "one"])
@@ -90,8 +91,8 @@ def test_failed_replay_does_not_partially_modify_database(
     database = Database()
     database.set("existing", "preserve")
 
-    original_apply = manager._apply_record
     calls = 0
+    original_apply = manager._apply_record
 
     def failing_apply(target_database, record):
         nonlocal calls
@@ -102,7 +103,11 @@ def test_failed_replay_does_not_partially_modify_database(
 
         return original_apply(target_database, record)
 
-    monkeypatch.setattr(manager, "_apply_record", failing_apply)
+    monkeypatch.setattr(
+        manager,
+        "_apply_record",
+        failing_apply,
+    )
 
     with pytest.raises(AOFError):
         manager.replay(database)
@@ -114,8 +119,6 @@ def test_failed_replay_does_not_partially_modify_database(
 
 
 def test_replaying_aof_twice_produces_same_state(tmp_path):
-    """Repeated replay should not change the resulting database state."""
-
     manager = AOFManager(tmp_path / "appendonly.aof")
 
     manager.append(["SET", "name", "Ishant"])
@@ -144,31 +147,29 @@ def test_replaying_aof_twice_produces_same_state(tmp_path):
 
 
 def test_append_after_incomplete_record(tmp_path):
-    """A new append must not be joined to an incomplete record."""
-
     file_path = tmp_path / "appendonly.aof"
     manager = AOFManager(file_path)
 
     manager.append(["SET", "first", "one"])
 
     with file_path.open("ab") as aof_file:
-        aof_file.write(b'{"version":1,"command":')
+        aof_file.write(b'{"version":2,"sequence":')
+
+    # Reopening the manager must recover and truncate the incomplete tail.
+    recovered_manager = AOFManager(file_path)
+
+    assert recovered_manager.last_sequence == 1
+
+    recovered_manager.append(["SET", "second", "two"])
 
     database = Database()
-    manager.replay(database)
 
-    manager.append(["SET", "second", "two"])
-
-    restored = Database()
-    manager.replay(restored)
-
-    assert restored.get("first") == "one"
-    assert restored.get("second") == "two"
+    assert recovered_manager.replay(database) == 2
+    assert database.get("first") == "one"
+    assert database.get("second") == "two"
 
 
 def test_invalid_utf8_complete_record_is_rejected(tmp_path):
-    """A complete record containing invalid UTF-8 must be rejected."""
-
     file_path = tmp_path / "appendonly.aof"
     manager = AOFManager(file_path)
 
@@ -191,15 +192,13 @@ def test_failed_truncation_does_not_modify_database(
     tmp_path,
     monkeypatch,
 ):
-    """A failed incomplete-record cleanup must abort replay."""
-
     file_path = tmp_path / "appendonly.aof"
     manager = AOFManager(file_path)
 
     manager.append(["SET", "first", "one"])
 
     with file_path.open("ab") as aof_file:
-        aof_file.write(b'{"version":1,"command":')
+        aof_file.write(b'{"version":2,"sequence":')
 
     database = Database()
     database.set("existing", "preserve")
