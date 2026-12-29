@@ -1,6 +1,5 @@
 
 import json
-import time
 
 import pytest
 
@@ -13,14 +12,17 @@ def test_append_write_command(tmp_path):
 
     assert manager.append(["SET", "name", "Ishant"]) is True
 
-    lines = manager.file_path.read_text(encoding="utf-8").splitlines()
+    lines = manager.file_path.read_text(
+        encoding="utf-8"
+    ).splitlines()
 
     assert len(lines) == 1
 
     record = json.loads(lines[0])
 
     assert record["command"] == ["SET", "name", "Ishant"]
-    assert record["version"] == 1
+    assert record["version"] == 2
+    assert record["sequence"] == 1
 
 
 def test_append_multiple_commands(tmp_path):
@@ -30,9 +32,11 @@ def test_append_multiple_commands(tmp_path):
     manager.append(["SET", "language", "Python"])
     manager.append(["DEL", "language"])
 
-    assert len(manager.file_path.read_text(
+    lines = manager.file_path.read_text(
         encoding="utf-8"
-    ).splitlines()) == 3
+    ).splitlines()
+
+    assert len(lines) == 3
 
 
 def test_non_write_command_is_not_appended(tmp_path):
@@ -146,26 +150,22 @@ def test_incomplete_final_record_is_ignored(tmp_path):
     manager.append(["SET", "name", "Ishant"])
 
     with file_path.open("ab") as aof_file:
-        aof_file.write(b'{"version":1,"command":')
+        aof_file.write(b'{"version":2,"sequence":')
 
     database = Database()
 
     assert manager.replay(database) == 1
     assert database.get("name") == "Ishant"
 
-    # The incomplete final record should be removed.
     assert file_path.read_bytes().endswith(b"\n")
 
 
 def test_corrupted_complete_record_is_rejected(tmp_path):
     file_path = tmp_path / "appendonly.aof"
-
     file_path.write_bytes(b"not-valid-json\n")
 
-    manager = AOFManager(file_path)
-
     with pytest.raises(AOFError):
-        manager.replay(Database())
+        AOFManager(file_path)
 
 
 def test_unsupported_record_version_is_rejected(tmp_path):
@@ -179,10 +179,8 @@ def test_unsupported_record_version_is_rejected(tmp_path):
         encoding="utf-8",
     )
 
-    manager = AOFManager(file_path)
-
     with pytest.raises(AOFError):
-        manager.replay(Database())
+        AOFManager(file_path)
 
 
 def test_invalid_command_arguments_are_rejected(tmp_path):
