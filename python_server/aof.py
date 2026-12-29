@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 from python_server.database import Database
+from python_server.file_lock import file_lock
 
 
 AOF_VERSION = 2
@@ -34,11 +35,21 @@ class AOFManager:
         self.lock = threading.RLock()
         self.last_sequence = 0
 
+        lock_path = self._get_lock_path()
+
         with self.lock:
-            self.last_sequence = self._recover_sequence()
+            with file_lock(lock_path):
+                self.last_sequence = self._recover_sequence()
+
+    def _get_lock_path(self):
+        """Return the shared lock-file path."""
+
+        return self.file_path.with_name(
+            self.file_path.name + ".lock"
+        )
 
     def append(self, command):
-        """Append a database write command with a sequence number."""
+        """Append a database write command with a globally safe sequence."""
 
         if not isinstance(command, (list, tuple)) or not command:
             raise AOFError("Command must be a non-empty sequence")
@@ -55,51 +66,56 @@ class AOFManager:
             )
 
         with self.lock:
-            sequence = self.last_sequence + 1
+            with file_lock(self._get_lock_path()):
+                # Refresh sequence because another manager may have
+                # appended records since this manager last accessed it.
+                self.last_sequence = self._recover_sequence()
 
-            record = {
-                "version": AOF_VERSION,
-                "sequence": sequence,
-                "command": [operation] + parts[1:],
-            }
+                sequence = self.last_sequence + 1
 
-            if operation == "EXPIRE":
+                record = {
+                    "version": AOF_VERSION,
+                    "sequence": sequence,
+                    "command": [operation] + parts[1:],
+                }
+
+                if operation == "EXPIRE":
+                    try:
+                        seconds = int(parts[2])
+                    except ValueError as error:
+                        raise AOFError(
+                            "EXPIRE requires an integer expiration time"
+                        ) from error
+
+                    record["expires_at"] = time.time() + seconds
+
                 try:
-                    seconds = int(parts[2])
-                except ValueError as error:
+                    encoded = (
+                        json.dumps(
+                            record,
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                            allow_nan=False,
+                        ).encode("utf-8")
+                        + b"\n"
+                    )
+
+                    self.file_path.parent.mkdir(
+                        parents=True,
+                        exist_ok=True,
+                    )
+
+                    with self.file_path.open("ab") as aof_file:
+                        aof_file.write(encoded)
+                        aof_file.flush()
+                        os.fsync(aof_file.fileno())
+
+                except (OSError, TypeError, ValueError) as error:
                     raise AOFError(
-                        "EXPIRE requires an integer expiration time"
+                        f"Could not append AOF record: {error}"
                     ) from error
 
-                record["expires_at"] = time.time() + seconds
-
-            try:
-                encoded = (
-                    json.dumps(
-                        record,
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                        allow_nan=False,
-                    ).encode("utf-8")
-                    + b"\n"
-                )
-
-                self.file_path.parent.mkdir(
-                    parents=True,
-                    exist_ok=True,
-                )
-
-                with self.file_path.open("ab") as aof_file:
-                    aof_file.write(encoded)
-                    aof_file.flush()
-                    os.fsync(aof_file.fileno())
-
-            except (OSError, TypeError, ValueError) as error:
-                raise AOFError(
-                    f"Could not append AOF record: {error}"
-                ) from error
-
-            self.last_sequence = sequence
+                self.last_sequence = sequence
 
         return True
 
@@ -120,20 +136,21 @@ class AOFManager:
 
         try:
             with self.lock:
-                with self.file_path.open("r+b") as aof_file:
-                    data = aof_file.read()
+                with file_lock(self._get_lock_path()):
+                    with self.file_path.open("r+b") as aof_file:
+                        data = aof_file.read()
 
-                    records, valid_length, last_sequence = (
-                        self._parse_records(data)
-                    )
+                        records, valid_length, last_sequence = (
+                            self._parse_records(data)
+                        )
 
-                    if valid_length < len(data):
-                        aof_file.seek(valid_length)
-                        aof_file.truncate()
-                        aof_file.flush()
-                        os.fsync(aof_file.fileno())
+                        if valid_length < len(data):
+                            aof_file.seek(valid_length)
+                            aof_file.truncate()
+                            aof_file.flush()
+                            os.fsync(aof_file.fileno())
 
-                    self.last_sequence = last_sequence
+                        self.last_sequence = last_sequence
 
         except AOFError:
             raise
@@ -160,6 +177,7 @@ class AOFManager:
                 f"Could not replay AOF record: {error}"
             ) from error
 
+        # Commit the restored state only after all records succeed.
         with database.lock:
             with temporary_database.lock:
                 database.store = temporary_database.store
@@ -168,7 +186,7 @@ class AOFManager:
         return len(records_to_replay)
 
     def _recover_sequence(self):
-        """Recover the last sequence number from an existing AOF."""
+        """Recover the last sequence and clean an incomplete final record."""
 
         if not self.file_path.exists():
             return 0
@@ -203,6 +221,7 @@ class AOFManager:
         temporary_database = Database()
 
         with database.lock:
+            # Remove expired keys before copying.
             for key in database.store.keys():
                 database._remove_if_expired(key)
 
