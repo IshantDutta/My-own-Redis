@@ -8,6 +8,7 @@ from python_server.aof import AOFManager, AOFError
 from python_server.database import Database
 
 
+
 def test_concurrent_appends_produce_valid_records(tmp_path):
     file_path = tmp_path / "appendonly.aof"
     manager = AOFManager(file_path)
@@ -58,25 +59,34 @@ def test_concurrent_appends_produce_valid_records(tmp_path):
         assert record["command"][0] == "SET"
 
 
+
 def test_corruption_in_middle_of_aof_is_rejected(tmp_path):
     file_path = tmp_path / "appendonly.aof"
     manager = AOFManager(file_path)
 
     manager.append(["SET", "first", "one"])
 
+    # Introduce a corrupted complete record.
     with file_path.open("ab") as aof_file:
         aof_file.write(b"corrupted-record\n")
 
-    manager.append(["SET", "last", "three"])
+    # Appending must fail because the existing log is corrupted.
+    with pytest.raises(AOFError):
+        manager.append(["SET", "last", "three"])
 
+    # Replay must also reject the corrupted log.
     database = Database()
     database.set("existing", "preserve")
 
     with pytest.raises(AOFError):
         manager.replay(database)
 
+    # Failed operations must not modify the database.
     assert database.get("existing") == "preserve"
+    assert database.get("first") is None
+    assert database.get("last") is None
     assert database.dbsize() == 1
+
 
 
 def test_failed_replay_does_not_partially_modify_database(
