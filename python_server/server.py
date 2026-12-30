@@ -1,7 +1,10 @@
 
 import socket
 import threading
+from pathlib import Path
 
+from python_server.aof import AOFManager
+from python_server.checkpoint import CheckpointManager
 from python_server.database import Database
 from python_server.persistence import PersistenceManager
 from python_server.snapshot_scheduler import SnapshotScheduler
@@ -25,8 +28,13 @@ DEFAULT_PERSISTENCE_PATH = "redis_snapshot.json"
 DEFAULT_SNAPSHOT_INTERVAL = 60
 
 
-def process_command(command, database):
-    """Execute a command and return its result."""
+def process_command(
+    command,
+    database,
+    aof_manager=None,
+    operation_lock=None,
+):
+    """Execute a command, using AOF before database mutations."""
 
     command = command.strip()
 
@@ -36,6 +44,25 @@ def process_command(command, database):
     parts = command.split(maxsplit=2)
     operation = parts[0].upper()
 
+    def execute_write(aof_command, callback):
+        """Append a write to AOF before applying it."""
+
+        try:
+            if operation_lock is not None:
+                with operation_lock:
+                    if aof_manager is not None:
+                        aof_manager.append(aof_command)
+
+                    return callback()
+
+            if aof_manager is not None:
+                aof_manager.append(aof_command)
+
+            return callback()
+
+        except Exception as error:
+            return f"ERROR: Persistence write failed: {error}"
+
     if operation == "PING":
         if len(parts) != 1:
             return "ERROR: PING takes no arguments"
@@ -44,7 +71,11 @@ def process_command(command, database):
     elif operation == "SET":
         if len(parts) != 3:
             return "ERROR: Usage: SET key value"
-        return database.set(parts[1], parts[2])
+
+        return execute_write(
+            ["SET", parts[1], parts[2]],
+            lambda: database.set(parts[1], parts[2]),
+        )
 
     elif operation == "GET":
         if len(parts) != 2:
@@ -56,22 +87,32 @@ def process_command(command, database):
     elif operation == "DEL":
         if len(parts) != 2:
             return "ERROR: Usage: DEL key"
-        return "1" if database.delete(parts[1]) else "0"
+
+        return execute_write(
+            ["DEL", parts[1]],
+            lambda: "1" if database.delete(parts[1]) else "0",
+        )
 
     elif operation == "EXISTS":
         if len(parts) != 2:
             return "ERROR: Usage: EXISTS key"
+
         return "1" if database.exists(parts[1]) else "0"
 
     elif operation == "DBSIZE":
         if len(parts) != 1:
             return "ERROR: DBSIZE takes no arguments"
+
         return str(database.dbsize())
 
     elif operation == "FLUSHDB":
         if len(parts) != 1:
             return "ERROR: FLUSHDB takes no arguments"
-        return database.flushdb()
+
+        return execute_write(
+            ["FLUSHDB"],
+            database.flushdb,
+        )
 
     elif operation == "EXPIRE":
         if len(parts) != 3:
@@ -82,19 +123,30 @@ def process_command(command, database):
         except ValueError:
             return "ERROR: Expiration time must be an integer"
 
-        return str(database.expire(parts[1], seconds))
+        return execute_write(
+            ["EXPIRE", parts[1], str(seconds)],
+            lambda: str(database.expire(parts[1], seconds)),
+        )
 
     elif operation == "TTL":
         if len(parts) != 2:
             return "ERROR: Usage: TTL key"
+
         return str(database.ttl(parts[1]))
 
     elif operation == "PERSIST":
         if len(parts) != 2:
             return "ERROR: Usage: PERSIST key"
-        return str(database.persist(parts[1]))
+
+        return execute_write(
+            ["PERSIST", parts[1]],
+            lambda: str(database.persist(parts[1])),
+        )
 
     elif operation == "EXIT":
+        if len(parts) != 1:
+            return "ERROR: EXIT takes no arguments"
+
         return "GOODBYE"
 
     else:
@@ -112,6 +164,7 @@ def encode_response(command, response):
     if operation == "GET":
         if response == "(nil)":
             return encode_bulk_string(None)
+
         return encode_bulk_string(response)
 
     if operation in (
@@ -127,7 +180,14 @@ def encode_response(command, response):
     return encode_simple_string(response)
 
 
-def handle_client(client_socket, client_address, database, stop_event=None):
+def handle_client(
+    client_socket,
+    client_address,
+    database,
+    stop_event=None,
+    aof_manager=None,
+    operation_lock=None,
+):
     """Handle RESP communication with one client."""
 
     print(f"Client connected: {client_address}")
@@ -172,12 +232,14 @@ def handle_client(client_socket, client_address, database, stop_event=None):
 
                 response = process_command(
                     command_text,
-                    database
+                    database,
+                    aof_manager,
+                    operation_lock,
                 )
 
                 encoded_response = encode_response(
                     command,
-                    response
+                    response,
                 )
 
                 client_socket.sendall(encoded_response)
@@ -195,7 +257,7 @@ def handle_client(client_socket, client_address, database, stop_event=None):
 
 
 class RedisServer:
-    """Manage Redis networking, periodic snapshots and persistence."""
+    """Manage networking, AOF, checkpoints and database snapshots."""
 
     def __init__(
         self,
@@ -203,19 +265,47 @@ class RedisServer:
         port=PORT,
         persistence_path=DEFAULT_PERSISTENCE_PATH,
         snapshot_interval=DEFAULT_SNAPSHOT_INTERVAL,
+        aof_path=None,
+        checkpoint_path=None,
     ):
         self.host = host
         self.port = port
-        self.persistence_path = persistence_path
+        self.persistence_path = Path(persistence_path)
+
+        directory = self.persistence_path.parent
+
+        self.aof_path = (
+            Path(aof_path)
+            if aof_path is not None
+            else directory / "appendonly.aof"
+        )
+
+        self.checkpoint_path = (
+            Path(checkpoint_path)
+            if checkpoint_path is not None
+            else directory / "checkpoint.json"
+        )
 
         self.database = Database()
         self.persistence = PersistenceManager()
+
+        self.aof_manager = AOFManager(self.aof_path)
+
+        self.checkpoint_manager = CheckpointManager(
+            self.checkpoint_path
+        )
+
+        # Shared lock for writes and consistent snapshots.
+        self.operation_lock = threading.RLock()
 
         self.snapshot_scheduler = SnapshotScheduler(
             database=self.database,
             file_path=self.persistence_path,
             interval=snapshot_interval,
             persistence=self.persistence,
+            aof_manager=self.aof_manager,
+            checkpoint_manager=self.checkpoint_manager,
+            operation_lock=self.operation_lock,
         )
 
         self.server_socket = None
@@ -230,32 +320,97 @@ class RedisServer:
         self._shutdown_complete = False
         self._persistence_loaded = False
 
-    def serve_forever(self):
-        """Load the database, start snapshots and accept clients."""
+    def _load_database(self):
+        """Restore from checkpoint, legacy snapshot, or complete AOF."""
 
-        try:
-            # Restore database before accepting client requests.
-            loaded = self.persistence.load(
-                self.database,
-                self.persistence_path
+        checkpoint = self.checkpoint_manager.load()
+
+        if checkpoint is not None:
+            snapshot_path = (
+                self.checkpoint_path.parent
+                / checkpoint["snapshot_file"]
             )
 
-            self._persistence_loaded = True
+            loaded = self.persistence.load(
+                self.database,
+                snapshot_path,
+            )
 
-            if loaded:
-                print("Database snapshot loaded successfully.")
-            else:
-                print("No previous snapshot found. Starting empty database.")
+            if not loaded:
+                raise RuntimeError(
+                    "Checkpoint snapshot could not be loaded"
+                )
+
+            replayed = self.aof_manager.replay(
+                self.database,
+                after_sequence=checkpoint["aof_sequence"],
+            )
+
+            print(
+                f"Checkpoint loaded. Replayed {replayed} "
+                "newer AOF records."
+            )
+
+            return
+
+        # Migrate the old snapshot only when no AOF history exists.
+        if self.persistence_path.is_file():
+            if (
+                self.aof_path.is_file()
+                and self.aof_path.stat().st_size > 0
+            ):
+                raise RuntimeError(
+                    "AOF records exist but no checkpoint is present. "
+                    "Refusing unsafe legacy snapshot migration."
+                )
+
+            loaded = self.persistence.load(
+                self.database,
+                self.persistence_path,
+            )
+
+            if not loaded:
+                raise RuntimeError(
+                    "Existing legacy snapshot could not be loaded"
+                )
+
+            self.checkpoint_manager.save(
+                self.persistence_path.name,
+                0,
+            )
+
+            print(
+                "Legacy snapshot loaded and initial checkpoint created."
+            )
+
+            return
+
+        # No snapshot or checkpoint: recover entirely from AOF.
+        replayed = self.aof_manager.replay(
+            self.database,
+            after_sequence=0,
+        )
+
+        print(
+            f"No snapshot found. Replayed {replayed} AOF records."
+        )
+
+    def serve_forever(self):
+        """Restore the database, then accept client requests."""
+
+        try:
+            self._load_database()
+            self._persistence_loaded = True
 
             server = socket.socket(
                 socket.AF_INET,
-                socket.SOCK_STREAM
+                socket.SOCK_STREAM,
             )
 
             server.setsockopt(
                 socket.SOL_SOCKET,
                 socket.SO_REUSEADDR,
-                1
+                1,
             )
 
             server.bind((self.host, self.port))
@@ -264,18 +419,18 @@ class RedisServer:
 
             self.server_socket = server
 
-            # Start periodic snapshots after successful initialization.
             self.snapshot_scheduler.start()
 
             print(f"Redis server running on {self.host}:{self.port}")
+
             print(
-                f"Periodic snapshots enabled: "
+                "Periodic snapshots enabled: "
                 f"every {self.snapshot_scheduler.interval} seconds"
             )
+
             print("Waiting for connections...")
 
             while not self.stop_event.is_set():
-
                 try:
                     client_socket, client_address = server.accept()
 
@@ -288,7 +443,6 @@ class RedisServer:
                     raise
 
                 with self.lock:
-
                     if self.stop_event.is_set():
                         client_socket.close()
                         break
@@ -318,6 +472,8 @@ class RedisServer:
                 client_address,
                 self.database,
                 self.stop_event,
+                self.aof_manager,
+                self.operation_lock,
             )
 
         finally:
@@ -326,10 +482,9 @@ class RedisServer:
                 self.worker_threads.discard(current_thread)
 
     def shutdown(self):
-        """Stop workers and scheduler before the final snapshot."""
+        """Stop workers and save a final checkpointed snapshot."""
 
         with self.shutdown_lock:
-
             if self._shutdown_complete:
                 return
 
@@ -337,8 +492,7 @@ class RedisServer:
 
             self.stop_event.set()
 
-            # Stop periodic snapshots first.
-            # Wait for any active snapshot to finish.
+            # Stop periodic snapshots before final persistence.
             if not self.snapshot_scheduler.stop(timeout=None):
                 raise RuntimeError(
                     "Snapshot scheduler failed to stop"
@@ -383,14 +537,31 @@ class RedisServer:
                     "Cannot save database while client workers remain active"
                 )
 
-            # Perform the final snapshot after all workers stop.
+            # Save final snapshot at the legacy persistence path.
+            # Checkpoint references the exact AOF sequence captured
+            # under the same operation lock.
             if self._persistence_loaded:
-                self.persistence.save(
-                    self.database,
-                    self.persistence_path
-                )
+                with self.operation_lock:
+                    sequence = self.aof_manager.last_sequence
 
-                print("Final database snapshot saved successfully.")
+                    saved = self.persistence.save(
+                        self.database,
+                        self.persistence_path,
+                    )
+
+                    if saved is False:
+                        raise RuntimeError(
+                            "Final database snapshot could not be saved"
+                        )
+
+                    self.checkpoint_manager.save(
+                        self.persistence_path.name,
+                        sequence,
+                    )
+
+                print(
+                    "Final database snapshot and checkpoint saved."
+                )
 
             self._shutdown_complete = True
 
