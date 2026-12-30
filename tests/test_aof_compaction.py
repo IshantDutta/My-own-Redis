@@ -4,7 +4,30 @@ import json
 import pytest
 
 from python_server.aof import AOFError, AOFManager
+from python_server.checkpoint import CheckpointManager
 from python_server.database import Database
+
+
+def create_checkpoint(tmp_path, sequence):
+    """Create a snapshot and a valid durable checkpoint."""
+
+    snapshot_path = tmp_path / "snapshot.json"
+
+    snapshot_path.write_text(
+        '{"entries":[]}',
+        encoding="utf-8",
+    )
+
+    checkpoint_manager = CheckpointManager(
+        tmp_path / "checkpoint.json"
+    )
+
+    checkpoint_manager.save(
+        snapshot_path.name,
+        sequence,
+    )
+
+    return checkpoint_manager
 
 
 def test_compaction_preserves_global_sequence_numbers(tmp_path):
@@ -19,7 +42,8 @@ def test_compaction_preserves_global_sequence_numbers(tmp_path):
 
     assert manager.last_sequence == 3
 
-    manager.compact(2)
+    checkpoint = create_checkpoint(tmp_path, 2)
+    manager.compact(checkpoint)
 
     assert manager.base_sequence == 2
     assert manager.last_sequence == 3
@@ -52,7 +76,8 @@ def test_compacted_aof_replays_records_after_checkpoint(tmp_path):
     manager.append(["SET", "second", "two"])
     manager.append(["SET", "third", "three"])
 
-    manager.compact(2)
+    checkpoint = create_checkpoint(tmp_path, 2)
+    manager.compact(checkpoint)
 
     database = Database()
 
@@ -68,7 +93,7 @@ def test_compacted_aof_replays_records_after_checkpoint(tmp_path):
 
 
 def test_replay_rejects_checkpoint_older_than_compacted_base(tmp_path):
-    """A checkpoint older than the compacted base cannot recover safely."""
+    """An older checkpoint cannot recover a compacted AOF safely."""
 
     aof_path = tmp_path / "appendonly.aof"
     manager = AOFManager(aof_path)
@@ -76,7 +101,8 @@ def test_replay_rejects_checkpoint_older_than_compacted_base(tmp_path):
     manager.append(["SET", "first", "one"])
     manager.append(["SET", "second", "two"])
 
-    manager.compact(2)
+    checkpoint = create_checkpoint(tmp_path, 2)
+    manager.compact(checkpoint)
 
     database = Database()
 
@@ -85,15 +111,17 @@ def test_replay_rejects_checkpoint_older_than_compacted_base(tmp_path):
 
 
 def test_compaction_rejects_checkpoint_newer_than_aof(tmp_path):
-    """Compaction must not claim records that were never appended."""
+    """Compaction must reject a checkpoint beyond the AOF sequence."""
 
     aof_path = tmp_path / "appendonly.aof"
     manager = AOFManager(aof_path)
 
     manager.append(["SET", "key", "value"])
 
+    checkpoint = create_checkpoint(tmp_path, 2)
+
     with pytest.raises(AOFError, match="newer than the latest"):
-        manager.compact(2)
+        manager.compact(checkpoint)
 
     assert manager.last_sequence == 1
 
@@ -110,12 +138,47 @@ def test_compaction_rejects_invalid_checkpoint_sequence(
     tmp_path,
     checkpoint_sequence,
 ):
-    """Checkpoint sequence must be a non-negative integer."""
+    """Compaction must reject invalid checkpoint sequence metadata."""
 
-    manager = AOFManager(tmp_path / "appendonly.aof")
+    manager = AOFManager(
+        tmp_path / "appendonly.aof"
+    )
 
-    with pytest.raises(AOFError, match="non-negative integer"):
-        manager.compact(checkpoint_sequence)
+    class InvalidCheckpoint:
+        """Simulate invalid checkpoint metadata."""
+
+        def load(self):
+            return {
+                "version": 1,
+                "snapshot_file": "snapshot.json",
+                "aof_sequence": checkpoint_sequence,
+            }
+
+    with pytest.raises(
+        AOFError,
+        match="invalid AOF sequence",
+    ):
+        manager.compact(InvalidCheckpoint())
+
+
+def test_compaction_rejects_missing_checkpoint(tmp_path):
+    """Compaction must not proceed without a durable checkpoint."""
+
+    manager = AOFManager(
+        tmp_path / "appendonly.aof"
+    )
+
+    manager.append(["SET", "key", "value"])
+
+    checkpoint = CheckpointManager(
+        tmp_path / "missing_checkpoint.json"
+    )
+
+    with pytest.raises(
+        AOFError,
+        match="without a durable checkpoint",
+    ):
+        manager.compact(checkpoint)
 
 
 def test_compaction_preserves_expiration_timestamps(tmp_path):
@@ -134,7 +197,8 @@ def test_compaction_preserves_expiration_timestamps(tmp_path):
     original_expire = json.loads(original_lines[1])
     original_timestamp = original_expire["expires_at"]
 
-    manager.compact(1)
+    checkpoint = create_checkpoint(tmp_path, 1)
+    manager.compact(checkpoint)
 
     compacted_lines = aof_path.read_text(
         encoding="utf-8"
@@ -178,7 +242,8 @@ def test_compaction_converts_legacy_records_to_current_format(tmp_path):
 
     assert manager.last_sequence == 3
 
-    manager.compact(1)
+    checkpoint = create_checkpoint(tmp_path, 1)
+    manager.compact(checkpoint)
 
     lines = aof_path.read_text(
         encoding="utf-8"
@@ -211,7 +276,8 @@ def test_compaction_discards_incomplete_final_record(tmp_path):
     with aof_path.open("ab") as aof_file:
         aof_file.write(b'{"version":2,"sequence":3')
 
-    manager.compact(1)
+    checkpoint = create_checkpoint(tmp_path, 1)
+    manager.compact(checkpoint)
 
     assert manager.last_sequence == 2
     assert manager.base_sequence == 1
