@@ -55,22 +55,16 @@ class SnapshotScheduler:
 
     @property
     def is_running(self):
-        """Return whether the scheduler worker is active."""
-
         with self._lock:
             return self._running
 
     @property
     def last_error(self):
-        """Return the most recent snapshot error, if any."""
-
         with self._lock:
             return self._last_error
 
     @property
     def successful_snapshots(self):
-        """Return the number of successful scheduled snapshots."""
-
         with self._lock:
             return self._successful_snapshots
 
@@ -95,37 +89,39 @@ class SnapshotScheduler:
         return True
 
     def _next_snapshot_path(self):
-        """Generate a new snapshot filename without overwriting old ones."""
+        """Generate snapshot filenames without overwriting old snapshots."""
+
+        if self.checkpoint_manager is None:
+            return self.file_path
 
         directory = self.file_path.parent
         stem = self.file_path.stem
         suffix = self.file_path.suffix
 
+        checkpoint = self.checkpoint_manager.load()
+
+        # Preserve the original filename for the first snapshot.
+        if checkpoint is None and not self.file_path.exists():
+            return self.file_path
+
         generation = 1
 
-        if self.checkpoint_manager is not None:
-            checkpoint = self.checkpoint_manager.load()
+        if checkpoint is not None:
+            previous_name = Path(checkpoint["snapshot_file"])
 
-            if checkpoint is not None:
-                previous_name = Path(
-                    checkpoint["snapshot_file"]
-                )
+            prefix = f"{stem}_"
 
-                prefix = f"{stem}_"
+            if (
+                previous_name.name.startswith(prefix)
+                and previous_name.suffix == suffix
+            ):
+                number = previous_name.stem[len(prefix):]
 
-                if (
-                    previous_name.name.startswith(prefix)
-                    and previous_name.suffix == suffix
-                ):
-                    number = previous_name.stem[len(prefix):]
-
-                    if number.isdigit():
-                        generation = int(number) + 1
+                if number.isdigit():
+                    generation = int(number) + 1
 
         while True:
-            filename = (
-                f"{stem}_{generation:06d}{suffix}"
-            )
+            filename = f"{stem}_{generation:06d}{suffix}"
             destination = directory / filename
 
             if not destination.exists():
@@ -186,9 +182,7 @@ class SnapshotScheduler:
                     with self._lock:
                         self._last_error = error
 
-                    print(
-                        f"Scheduled snapshot failed: {error}"
-                    )
+                    print(f"Scheduled snapshot failed: {error}")
 
                 else:
                     with self._lock:
@@ -202,11 +196,7 @@ class SnapshotScheduler:
                 self._running = False
 
     def stop(self, timeout=None):
-        """
-        Stop the scheduler and wait for an active snapshot to finish.
-
-        Returns False if the worker does not stop within the timeout.
-        """
+        """Stop the worker and wait for an active snapshot to finish."""
 
         self.stop_event.set()
 
