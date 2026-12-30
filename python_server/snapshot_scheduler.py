@@ -10,7 +10,7 @@ DEFAULT_SNAPSHOT_INTERVAL = 60
 
 
 class SnapshotScheduler:
-    """Run periodic database snapshots in a background thread."""
+    """Run periodic snapshots and compact AOF after checkpoints."""
 
     def __init__(
         self,
@@ -38,7 +38,6 @@ class SnapshotScheduler:
         self.database = database
         self.file_path = Path(file_path)
         self.interval = interval
-
         self.persistence = persistence or PersistenceManager()
 
         self.aof_manager = aof_manager
@@ -52,6 +51,8 @@ class SnapshotScheduler:
         self._running = False
         self._last_error = None
         self._successful_snapshots = 0
+        self._successful_compactions = 0
+        self._last_compaction_error = None
 
     @property
     def is_running(self):
@@ -67,6 +68,16 @@ class SnapshotScheduler:
     def successful_snapshots(self):
         with self._lock:
             return self._successful_snapshots
+
+    @property
+    def successful_compactions(self):
+        with self._lock:
+            return self._successful_compactions
+
+    @property
+    def last_compaction_error(self):
+        with self._lock:
+            return self._last_compaction_error
 
     def start(self):
         """Start the periodic snapshot worker."""
@@ -89,20 +100,20 @@ class SnapshotScheduler:
         return True
 
     def _next_snapshot_path(self):
-        """Generate snapshot filenames without overwriting old snapshots."""
+        """Generate a safe snapshot path."""
 
+        # Preserve the original path for the first snapshot.
         if self.checkpoint_manager is None:
+            return self.file_path
+
+        checkpoint = self.checkpoint_manager.load()
+
+        if checkpoint is None and not self.file_path.exists():
             return self.file_path
 
         directory = self.file_path.parent
         stem = self.file_path.stem
         suffix = self.file_path.suffix
-
-        checkpoint = self.checkpoint_manager.load()
-
-        # Preserve the original filename for the first snapshot.
-        if checkpoint is None and not self.file_path.exists():
-            return self.file_path
 
         generation = 1
 
@@ -130,7 +141,7 @@ class SnapshotScheduler:
             generation += 1
 
     def _save_snapshot(self):
-        """Save a snapshot and checkpoint it at one consistent sequence."""
+        """Save snapshot, checkpoint it and attempt AOF compaction."""
 
         if self.checkpoint_manager is None:
             return self.persistence.save(
@@ -146,7 +157,6 @@ class SnapshotScheduler:
 
         with lock:
             sequence = self.aof_manager.last_sequence
-
             snapshot_path = self._next_snapshot_path()
 
             saved = self.persistence.save(
@@ -159,10 +169,32 @@ class SnapshotScheduler:
                     "Persistence manager did not save the snapshot"
                 )
 
+            # The checkpoint must be durable before compaction.
             self.checkpoint_manager.save(
                 snapshot_path.name,
                 sequence,
             )
+
+            try:
+                self.aof_manager.compact(
+                    self.checkpoint_manager
+                )
+
+            except Exception as error:
+                with self._lock:
+                    self._last_compaction_error = error
+
+                print(
+                    f"AOF compaction failed; checkpoint remains valid: "
+                    f"{error}"
+                )
+
+            else:
+                with self._lock:
+                    self._successful_compactions += 1
+                    self._last_compaction_error = None
+
+                print("AOF compaction completed successfully.")
 
         return True
 
@@ -176,13 +208,20 @@ class SnapshotScheduler:
                     break
 
                 try:
-                    self._save_snapshot()
+                    saved = self._save_snapshot()
+
+                    if saved is False:
+                        raise RuntimeError(
+                            "Persistence manager did not save the snapshot"
+                        )
 
                 except Exception as error:
                     with self._lock:
                         self._last_error = error
 
-                    print(f"Scheduled snapshot failed: {error}")
+                    print(
+                        f"Scheduled snapshot failed: {error}"
+                    )
 
                 else:
                     with self._lock:
@@ -196,7 +235,7 @@ class SnapshotScheduler:
                 self._running = False
 
     def stop(self, timeout=None):
-        """Stop the worker and wait for an active snapshot to finish."""
+        """Stop the scheduler and wait for an active snapshot to finish."""
 
         self.stop_event.set()
 
