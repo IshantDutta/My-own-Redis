@@ -2,6 +2,7 @@
 import json
 import math
 import os
+import tempfile
 import threading
 import time
 
@@ -13,6 +14,7 @@ from python_server.file_lock import file_lock
 
 AOF_VERSION = 2
 LEGACY_AOF_VERSION = 1
+COMPACTED_AOF_VERSION = 3
 
 SUPPORTED_COMMANDS = {
     "SET": 3,
@@ -28,17 +30,16 @@ class AOFError(Exception):
 
 
 class AOFManager:
-    """Append and replay database operations with sequence numbers."""
+    """Append, replay and compact database operations with sequence numbers."""
 
     def __init__(self, file_path):
         self.file_path = Path(file_path)
         self.lock = threading.RLock()
         self.last_sequence = 0
-
-        lock_path = self._get_lock_path()
+        self.base_sequence = 0
 
         with self.lock:
-            with file_lock(lock_path):
+            with file_lock(self._get_lock_path()):
                 self.last_sequence = self._recover_sequence()
 
     def _get_lock_path(self):
@@ -68,7 +69,7 @@ class AOFManager:
         with self.lock:
             with file_lock(self._get_lock_path()):
                 # Refresh sequence because another manager may have
-                # appended records since this manager last accessed it.
+                # appended or compacted the file since our last access.
                 self.last_sequence = self._recover_sequence()
 
                 sequence = self.last_sequence + 1
@@ -152,6 +153,12 @@ class AOFManager:
 
                         self.last_sequence = last_sequence
 
+                        if after_sequence < self.base_sequence:
+                            raise AOFError(
+                                "Checkpoint is older than the compacted "
+                                "AOF base sequence"
+                            )
+
         except AOFError:
             raise
 
@@ -185,10 +192,160 @@ class AOFManager:
 
         return len(records_to_replay)
 
+    def compact(self, checkpoint_sequence):
+        """
+        Atomically remove AOF records covered by a durable checkpoint.
+
+        Records newer than checkpoint_sequence are retained. The compacted
+        file begins with a version 3 header containing the base sequence.
+        Global sequence numbers are never reset.
+        """
+
+        if (
+            isinstance(checkpoint_sequence, bool)
+            or not isinstance(checkpoint_sequence, int)
+            or checkpoint_sequence < 0
+        ):
+            raise AOFError(
+                "Checkpoint sequence must be a non-negative integer"
+            )
+
+        temporary_path = None
+
+        with self.lock:
+            with file_lock(self._get_lock_path()):
+                try:
+                    self.last_sequence = self._recover_sequence()
+
+                    if checkpoint_sequence < self.base_sequence:
+                        raise AOFError(
+                            "Checkpoint sequence is older than the "
+                            "current AOF base sequence"
+                        )
+
+                    if checkpoint_sequence > self.last_sequence:
+                        raise AOFError(
+                            "Checkpoint sequence is newer than the "
+                            "latest AOF sequence"
+                        )
+
+                    if not self.file_path.exists():
+                        if checkpoint_sequence != 0:
+                            raise AOFError(
+                                "Cannot compact a missing AOF to a "
+                                "non-zero checkpoint sequence"
+                            )
+                        return True
+
+                    with self.file_path.open("rb") as aof_file:
+                        data = aof_file.read()
+
+                    records, valid_length, last_sequence = (
+                        self._parse_records(data)
+                    )
+
+                    if valid_length < len(data):
+                        # Match normal recovery behaviour: discard only
+                        # an incomplete final record before compaction.
+                        with self.file_path.open("r+b") as aof_file:
+                            aof_file.seek(valid_length)
+                            aof_file.truncate()
+                            aof_file.flush()
+                            os.fsync(aof_file.fileno())
+
+                    retained_records = [
+                        record
+                        for record in records
+                        if record["sequence"] > checkpoint_sequence
+                    ]
+
+                    header = {
+                        "version": COMPACTED_AOF_VERSION,
+                        "type": "header",
+                        "base_sequence": checkpoint_sequence,
+                    }
+
+                    output = [
+                        json.dumps(
+                            header,
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                            allow_nan=False,
+                        ).encode("utf-8") + b"\n"
+                    ]
+
+                    for record in retained_records:
+                        # Normalize legacy v1 records to v2 records,
+                        # assigning their effective global sequence.
+                        normalized = {
+                            "version": AOF_VERSION,
+                            "sequence": record["sequence"],
+                            "command": record["command"],
+                        }
+
+                        if "expires_at" in record:
+                            normalized["expires_at"] = record["expires_at"]
+
+                        output.append(
+                            json.dumps(
+                                normalized,
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                                allow_nan=False,
+                            ).encode("utf-8") + b"\n"
+                        )
+
+                    self.file_path.parent.mkdir(
+                        parents=True,
+                        exist_ok=True,
+                    )
+
+                    with tempfile.NamedTemporaryFile(
+                        mode="wb",
+                        dir=self.file_path.parent,
+                        prefix=f".{self.file_path.name}.",
+                        suffix=".tmp",
+                        delete=False,
+                    ) as temporary_file:
+                        temporary_path = Path(temporary_file.name)
+
+                        temporary_file.write(b"".join(output))
+                        temporary_file.flush()
+                        os.fsync(temporary_file.fileno())
+
+                    # The temporary file is closed before replacement,
+                    # which is required for Windows compatibility.
+                    os.replace(
+                        temporary_path,
+                        self.file_path,
+                    )
+                    temporary_path = None
+
+                    self.base_sequence = checkpoint_sequence
+                    self.last_sequence = last_sequence
+
+                except AOFError:
+                    raise
+
+                except (OSError, TypeError, ValueError) as error:
+                    raise AOFError(
+                        f"Could not compact AOF file: {error}"
+                    ) from error
+
+                finally:
+                    if temporary_path is not None:
+                        try:
+                            temporary_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+
+        return True
+
     def _recover_sequence(self):
         """Recover the last sequence and clean an incomplete final record."""
 
         if not self.file_path.exists():
+            self.base_sequence = 0
             return 0
 
         try:
@@ -236,13 +393,61 @@ class AOFManager:
         return temporary_database
 
     def _parse_records(self, data):
-        """Validate records and assign effective sequence numbers."""
+        """Validate records, compacted headers and effective sequences."""
 
         records = []
         valid_length = 0
-        expected_sequence = 1
+        base_sequence = 0
 
         lines = data.splitlines(keepends=True)
+
+        if not lines:
+            self.base_sequence = 0
+            return records, 0, 0
+
+        first_line = lines[0]
+
+        if first_line.endswith(b"\n"):
+            first_raw = first_line[:-1]
+
+            if first_raw.endswith(b"\r"):
+                first_raw = first_raw[:-1]
+
+            try:
+                first_record = json.loads(first_raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                first_record = None
+
+            if (
+                isinstance(first_record, dict)
+                and first_record.get("version") == COMPACTED_AOF_VERSION
+            ):
+                if (
+                    first_record.get("type") != "header"
+                    or set(first_record) != {
+                        "version",
+                        "type",
+                        "base_sequence",
+                    }
+                ):
+                    raise AOFError("Invalid compacted AOF header")
+
+                base_sequence = first_record.get("base_sequence")
+
+                if (
+                    isinstance(base_sequence, bool)
+                    or not isinstance(base_sequence, int)
+                    or base_sequence < 0
+                ):
+                    raise AOFError(
+                        "Invalid compacted AOF base sequence"
+                    )
+
+                valid_length = len(first_line)
+                lines = lines[1:]
+
+        self.base_sequence = base_sequence
+        expected_sequence = base_sequence + 1
 
         for index, line in enumerate(lines):
             if not line.endswith(b"\n"):
