@@ -8,6 +8,7 @@ import time
 
 from pathlib import Path
 
+from python_server.checkpoint import CheckpointError
 from python_server.database import Database
 from python_server.file_lock import file_lock
 
@@ -68,10 +69,7 @@ class AOFManager:
 
         with self.lock:
             with file_lock(self._get_lock_path()):
-                # Refresh sequence because another manager may have
-                # appended or compacted the file since our last access.
                 self.last_sequence = self._recover_sequence()
-
                 sequence = self.last_sequence + 1
 
                 record = {
@@ -133,6 +131,10 @@ class AOFManager:
             )
 
         if not self.file_path.exists():
+            if after_sequence < self.base_sequence:
+                raise AOFError(
+                    "Checkpoint is older than the compacted AOF base sequence"
+                )
             return 0
 
         try:
@@ -184,7 +186,6 @@ class AOFManager:
                 f"Could not replay AOF record: {error}"
             ) from error
 
-        # Commit the restored state only after all records succeed.
         with database.lock:
             with temporary_database.lock:
                 database.store = temporary_database.store
@@ -192,22 +193,17 @@ class AOFManager:
 
         return len(records_to_replay)
 
-    def compact(self, checkpoint_sequence):
+    def compact(self, checkpoint_manager):
         """
-        Atomically remove AOF records covered by a durable checkpoint.
+        Compact the AOF using a verified durable checkpoint.
 
-        Records newer than checkpoint_sequence are retained. The compacted
-        file begins with a version 3 header containing the base sequence.
-        Global sequence numbers are never reset.
+        The checkpoint manager must load a valid manifest whose referenced
+        snapshot exists. Records covered by that checkpoint are removed.
         """
 
-        if (
-            isinstance(checkpoint_sequence, bool)
-            or not isinstance(checkpoint_sequence, int)
-            or checkpoint_sequence < 0
-        ):
+        if not callable(getattr(checkpoint_manager, "load", None)):
             raise AOFError(
-                "Checkpoint sequence must be a non-negative integer"
+                "A valid CheckpointManager is required for compaction"
             )
 
         temporary_path = None
@@ -217,23 +213,43 @@ class AOFManager:
                 try:
                     self.last_sequence = self._recover_sequence()
 
+                    checkpoint = checkpoint_manager.load()
+
+                    if checkpoint is None:
+                        raise AOFError(
+                            "Cannot compact without a durable checkpoint"
+                        )
+
+                    if not isinstance(checkpoint, dict):
+                        raise AOFError(
+                            "Checkpoint metadata must be a dictionary"
+                        )
+
+                    checkpoint_sequence = checkpoint.get("aof_sequence")
+
+                    if (
+                        isinstance(checkpoint_sequence, bool)
+                        or not isinstance(checkpoint_sequence, int)
+                        or checkpoint_sequence < 0
+                    ):
+                        raise AOFError(
+                            "Checkpoint contains an invalid AOF sequence"
+                        )
+
                     if checkpoint_sequence < self.base_sequence:
                         raise AOFError(
-                            "Checkpoint sequence is older than the "
-                            "current AOF base sequence"
+                            "Checkpoint is older than the current AOF base sequence"
                         )
 
                     if checkpoint_sequence > self.last_sequence:
                         raise AOFError(
-                            "Checkpoint sequence is newer than the "
-                            "latest AOF sequence"
+                            "Checkpoint sequence is newer than the latest AOF sequence"
                         )
 
                     if not self.file_path.exists():
                         if checkpoint_sequence != 0:
                             raise AOFError(
-                                "Cannot compact a missing AOF to a "
-                                "non-zero checkpoint sequence"
+                                "Cannot compact a missing AOF to a non-zero checkpoint"
                             )
                         return True
 
@@ -245,8 +261,6 @@ class AOFManager:
                     )
 
                     if valid_length < len(data):
-                        # Match normal recovery behaviour: discard only
-                        # an incomplete final record before compaction.
                         with self.file_path.open("r+b") as aof_file:
                             aof_file.seek(valid_length)
                             aof_file.truncate()
@@ -275,8 +289,6 @@ class AOFManager:
                     ]
 
                     for record in retained_records:
-                        # Normalize legacy v1 records to v2 records,
-                        # assigning their effective global sequence.
                         normalized = {
                             "version": AOF_VERSION,
                             "sequence": record["sequence"],
@@ -313,8 +325,6 @@ class AOFManager:
                         temporary_file.flush()
                         os.fsync(temporary_file.fileno())
 
-                    # The temporary file is closed before replacement,
-                    # which is required for Windows compatibility.
                     os.replace(
                         temporary_path,
                         self.file_path,
@@ -326,6 +336,11 @@ class AOFManager:
 
                 except AOFError:
                     raise
+
+                except CheckpointError as error:
+                    raise AOFError(
+                        f"Cannot compact using an invalid checkpoint: {error}"
+                    ) from error
 
                 except (OSError, TypeError, ValueError) as error:
                     raise AOFError(
@@ -378,7 +393,6 @@ class AOFManager:
         temporary_database = Database()
 
         with database.lock:
-            # Remove expired keys before copying.
             for key in database.store.keys():
                 database._remove_if_expired(key)
 
