@@ -127,8 +127,9 @@ def send_command(port, *parts):
                 return response_type, value
 
 
-def wait_for_checkpoint(tmp_path, timeout=5):
-    """Wait until a valid checkpoint references a saved snapshot."""
+
+def wait_for_checkpoint(tmp_path, timeout=5, min_sequence=1):
+    """Wait for a checkpoint covering the expected AOF sequence."""
 
     checkpoint_path = tmp_path / "checkpoint.json"
     deadline = time.monotonic() + timeout
@@ -144,7 +145,14 @@ def wait_for_checkpoint(tmp_path, timeout=5):
                     tmp_path / checkpoint["snapshot_file"]
                 )
 
-                if snapshot_path.is_file():
+                sequence = checkpoint["aof_sequence"]
+
+                if (
+                    isinstance(sequence, int)
+                    and not isinstance(sequence, bool)
+                    and sequence >= min_sequence
+                    and snapshot_path.is_file()
+                ):
                     return checkpoint
 
             except (
@@ -157,7 +165,10 @@ def wait_for_checkpoint(tmp_path, timeout=5):
 
         time.sleep(0.02)
 
-    raise TimeoutError("A valid checkpoint was not created")
+    raise TimeoutError(
+        f"No valid checkpoint with sequence >= {min_sequence}"
+    )
+
 
 
 def test_acknowledged_write_survives_abrupt_process_crash(tmp_path):
