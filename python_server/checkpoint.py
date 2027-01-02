@@ -8,6 +8,12 @@ from pathlib import Path
 
 CHECKPOINT_VERSION = 1
 
+CHECKPOINT_FIELDS = {
+    "version",
+    "snapshot_file",
+    "aof_sequence",
+}
+
 
 class CheckpointError(Exception):
     """Raised when checkpoint metadata is invalid or cannot be saved."""
@@ -139,7 +145,18 @@ class CheckpointManager:
                 "Checkpoint must be a JSON object"
             )
 
-        if manifest.get("version") != CHECKPOINT_VERSION:
+        if set(manifest.keys()) != CHECKPOINT_FIELDS:
+            raise CheckpointError(
+                "Checkpoint contains missing or unexpected fields"
+            )
+
+        version = manifest.get("version")
+
+        if (
+            isinstance(version, bool)
+            or not isinstance(version, int)
+            or version != CHECKPOINT_VERSION
+        ):
             raise CheckpointError(
                 "Unsupported checkpoint version"
             )
