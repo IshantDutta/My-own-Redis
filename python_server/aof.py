@@ -135,6 +135,12 @@ class AOFManager:
                 raise AOFError(
                     "Checkpoint is older than the compacted AOF base sequence"
                 )
+
+            if after_sequence > self.last_sequence:
+                raise AOFError(
+                    "Checkpoint sequence is newer than the latest AOF sequence"
+                )
+
             return 0
 
         try:
@@ -154,6 +160,12 @@ class AOFManager:
                             os.fsync(aof_file.fileno())
 
                         self.last_sequence = last_sequence
+
+                        if after_sequence > self.last_sequence:
+                            raise AOFError(
+                                "Checkpoint sequence is newer than "
+                                "the latest AOF sequence"
+                            )
 
                         if after_sequence < self.base_sequence:
                             raise AOFError(
