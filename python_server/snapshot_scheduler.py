@@ -1,4 +1,5 @@
 
+import math
 import threading
 from contextlib import nullcontext
 from pathlib import Path
@@ -25,9 +26,10 @@ class SnapshotScheduler:
         if (
             isinstance(interval, bool)
             or not isinstance(interval, (int, float))
+            or not math.isfinite(interval)
             or interval <= 0
         ):
-            raise ValueError("Snapshot interval must be positive")
+            raise ValueError("Snapshot interval must be a positive finite number")
 
         if (aof_manager is None) != (checkpoint_manager is None):
             raise ValueError(
