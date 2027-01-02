@@ -10,6 +10,18 @@ from pathlib import Path
 
 FORMAT_VERSION = 1
 
+SNAPSHOT_FIELDS = {
+    "version",
+    "saved_at",
+    "entries",
+}
+
+ENTRY_FIELDS = {
+    "key",
+    "value",
+    "expires_at",
+}
+
 
 class PersistenceError(Exception):
     """Raised when a database snapshot cannot be saved or loaded."""
@@ -162,7 +174,7 @@ class PersistenceManager:
                 if remaining is not None:
                     database.expiration.set_expiration(
                         key,
-                        remaining
+                        remaining,
                     )
 
         return True
@@ -173,8 +185,28 @@ class PersistenceManager:
         if not isinstance(snapshot, dict):
             raise PersistenceError("Snapshot must be a JSON object")
 
-        if snapshot.get("version") != FORMAT_VERSION:
+        if set(snapshot.keys()) != SNAPSHOT_FIELDS:
+            raise PersistenceError(
+                "Snapshot contains missing or unexpected fields"
+            )
+
+        version = snapshot.get("version")
+
+        if (
+            isinstance(version, bool)
+            or not isinstance(version, int)
+            or version != FORMAT_VERSION
+        ):
             raise PersistenceError("Unsupported snapshot version")
+
+        saved_at = snapshot.get("saved_at")
+
+        if (
+            isinstance(saved_at, bool)
+            or not isinstance(saved_at, (int, float))
+            or not math.isfinite(saved_at)
+        ):
+            raise PersistenceError("Invalid snapshot timestamp")
 
         entries = snapshot.get("entries")
 
@@ -188,7 +220,7 @@ class PersistenceManager:
             if not isinstance(entry, dict):
                 raise PersistenceError("Invalid snapshot entry")
 
-            if set(entry) != {"key", "value", "expires_at"}:
+            if set(entry.keys()) != ENTRY_FIELDS:
                 raise PersistenceError("Invalid snapshot entry fields")
 
             key = entry["key"]
